@@ -75,7 +75,9 @@ def grab(hwnd, save_path=None):
     bmp = win32ui.CreateBitmap()
     bmp.CreateCompatibleBitmap(mfcDC, w, h)
     saveDC.SelectObject(bmp)
-    u.PrintWindow(hwnd, saveDC.GetSafeHdc(), 0)
+    # 必须用 PW_RENDERFULLCONTENT(2)：Electron/Chromium 架构窗口用 flag=0
+    # 会返回 TRUE 但缓冲区全 0，演示会误判为「护盾前也是全黑」。
+    u.PrintWindow(hwnd, saveDC.GetSafeHdc(), 0x00000002)
     bits = bmp.GetBitmapBits(True)
     if save_path:
         bmp.SaveBitmapFile(saveDC, save_path)
@@ -87,10 +89,21 @@ def grab(hwnd, save_path=None):
 
 
 def stats(bits):
-    total = len(bits)
-    # bytes.count 走 C 实现，比 Python 逐字节循环快几十倍
-    nonblack = total - bits.count(0)
-    return nonblack, total, (nonblack * 100.0 / total if total else 0)
+    """返回 (非黑像素数, 像素总数, 非黑占比%)。
+
+    按【像素】统计：B/G/R 三通道全为 0 才算黑。
+    不能按字节统计 —— GetBitmapBits 返回 BGRA，alpha 通道通常为 255，
+    按字节会把「纯黑 + alpha=255」误判为 25% 非黑。
+    """
+    npx = len(bits) // 4
+    if npx == 0:
+        return 0, 0, 0.0
+    black = 0
+    for i in range(0, len(bits) - 3, 4):
+        if bits[i] == 0 and bits[i + 1] == 0 and bits[i + 2] == 0:
+            black += 1
+    nonblack = npx - black
+    return nonblack, npx, (nonblack * 100.0 / npx)
 
 
 def main():

@@ -116,8 +116,28 @@ def _is_covered(hwnd, x, y):
     return h != hwnd
 
 
+PW_RENDERFULLCONTENT = 0x00000002
+
+
 def _printwindow_probe(hwnd):
-    """用 PrintWindow 抓目标窗口（不受遮挡影响），返回 (非黑占比, 尺寸)"""
+    """用 PrintWindow 抓目标窗口（不受遮挡影响），返回 (非黑像素占比, 尺寸)。
+
+    抓取标志：
+      必须用 PW_RENDERFULLCONTENT(2)，不能用 0。
+      Electron/Chromium 架构窗口（DeepSeek Harness、Edge、Chrome 等，类名
+      Chrome_WidgetWin_*）的渲染不走传统 GDI 路径，PrintWindow(flag=0) 会
+      返回 TRUE 但缓冲区全 0。实测 DSH：flag=0 非黑 0.00%，flag=2 非黑 100%。
+      用 flag=0 会让「无护盾基线」永远判为全黑，T2 必然失败，
+      也让「护盾后全黑」的判定失去意义（前后都是 0，无法区分）。
+
+    统计口径：
+      按【像素】统计（B/G/R 三通道全为 0 才算黑），不能按字节统计。
+      GetBitmapBits 返回 BGRA，alpha 通道通常是 255；按字节统计会把
+      「纯黑 + alpha=255」误判为 25% 非黑。实测护盾后按字节是 25.00%，
+      按像素是 0.00%（全黑）。
+
+    逐像素循环在 1941x1243 上约 0.09 秒，测试场景可接受。
+    """
     import win32ui
     l, t, r, b = win32gui.GetWindowRect(hwnd)
     w, h = max(1, r - l), max(1, b - t)
@@ -130,15 +150,21 @@ def _printwindow_probe(hwnd):
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
     user32.PrintWindow.restype = wintypes.BOOL
-    user32.PrintWindow(hwnd, saveDC.GetSafeHdc(), 0)
+    user32.PrintWindow(hwnd, saveDC.GetSafeHdc(), PW_RENDERFULLCONTENT)
     bits = bmp.GetBitmapBits(True)
     win32gui.DeleteObject(bmp.GetHandle())
     saveDC.DeleteDC()
     mfcDC.DeleteDC()
     win32gui.ReleaseDC(hwnd, hwndDC)
-    total = len(bits)
-    nonblack = total - bits.count(0)
-    return (nonblack * 100.0 / total if total else 0), (w, h)
+
+    n = len(bits) // 4
+    if n == 0:
+        return 0.0, (w, h)
+    black = 0
+    for i in range(0, len(bits) - 3, 4):
+        if bits[i] == 0 and bits[i + 1] == 0 and bits[i + 2] == 0:
+            black += 1
+    return (n - black) * 100.0 / n, (w, h)
 
 
 def _probe_screen_diff(hwnd):

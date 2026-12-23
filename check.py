@@ -63,11 +63,19 @@ if protected:
         bmp = win32ui.CreateBitmap()
         bmp.CreateCompatibleBitmap(mfcDC, w, h)
         saveDC.SelectObject(bmp)
-        user32.PrintWindow(hwnd, saveDC.GetSafeHdc(), 0)
+        # 必须用 PW_RENDERFULLCONTENT(2)：Electron/Chromium 架构窗口用 flag=0
+        # 会返回 TRUE 但缓冲区全 0，无法区分「护盾生效」与「根本抓不到内容」。
+        user32.PrintWindow(hwnd, saveDC.GetSafeHdc(), 0x00000002)
         bits = bmp.GetBitmapBits(True)
-        nonblack = sum(1 for x in bits if x != 0)
-        total = len(bits)
-        print(f"[check] PrintWindow 抓 {w}x{h}: 非黑字节 {nonblack}/{total} "
+        # 按【像素】统计：BGRA 的 alpha 通道通常为 255，按字节统计会把
+        # 「纯黑 + alpha=255」误判为 25% 非黑。B/G/R 三通道全为 0 才算黑。
+        npx = len(bits) // 4
+        black = 0
+        for i in range(0, len(bits) - 3, 4):
+            if bits[i] == 0 and bits[i + 1] == 0 and bits[i + 2] == 0:
+                black += 1
+        nonblack = npx - black
+        print(f"[check] PrintWindow 抓 {w}x{h}: 非黑像素 {nonblack}/{npx} "
               f"({'全黑，反制生效' if nonblack == 0 else '有画面，护盾未覆盖此窗口'})")
         win32gui.DeleteObject(bmp.GetHandle())
         saveDC.DeleteDC(); mfcDC.DeleteDC()
