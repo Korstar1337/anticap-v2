@@ -33,6 +33,7 @@ import win32process
 import psutil
 
 import inject_shield
+import rt
 
 try:
     import dpi_aware
@@ -98,12 +99,10 @@ def main():
     print("[protect_mine] 模式: 每个窗口只注入一次（常驻线程自维持），之后只读检查")
     try:
         if args.fog:
-            import subprocess
-            fog_proc = subprocess.Popen([
-                sys.executable, os.path.join(here, "fog.py"),
+            fog_proc = rt.spawn_script(
+                "fog.py",
                 "--name", ",".join(names), "--decoy", args.decoy,
-                "--interval", str(args.interval),
-            ])
+                "--interval", str(args.interval), inherit=True)
             print(f"[protect_mine] 已启动切换迷雾 fog.py (PID={fog_proc.pid})")
 
         tick = 0

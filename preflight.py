@@ -28,13 +28,22 @@ def is_admin():
 
 def elevate():
     """用 UAC 重新拉起自己（管理员）"""
+    import subprocess
+    import rt
     if is_admin():
         return True
-    script = os.path.abspath(sys.argv[0])
-    params = " ".join(f'"{a}"' for a in sys.argv[1:])
     try:
-        r = ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", sys.executable, f'"{script}" {params}', None, 1)
+        if rt.IS_FROZEN:
+            exe = sys.executable
+            tail = sys.argv[1:]
+            # 去掉 --elevate 自身的重复提权，保留 --worker 等上下文参数
+            tail = [a for a in tail if a != "--elevate"]
+            params = subprocess.list2cmdline(tail) if tail else ""
+            r = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params or None, None, 1)
+        else:
+            script = os.path.abspath(sys.argv[0])
+            params = subprocess.list2cmdline([script] + sys.argv[1:])
+            r = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
         if r > 32:
             print("[preflight] 已请求管理员权限，新窗口启动后请重跑命令")
             return False

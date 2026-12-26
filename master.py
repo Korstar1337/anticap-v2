@@ -20,6 +20,8 @@ import time
 
 import psutil
 
+import rt
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # 采集类软件的高频 API / 特征词
@@ -134,10 +136,10 @@ def spawn_protection():
     """启动护盾 + 虚拟屏宿主，返回进程列表"""
     procs = []
     for script, args in (("protect_mine.py", []), ("vscreen_host.py", ["--decoy"])):
-        p = subprocess.Popen([sys.executable, os.path.join(HERE, script)] + args,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = rt.spawn_script(script, *args,
+                            log_name=script.replace(".py", "_master.log"))
         procs.append((script, p.pid))
-        print(f"[master] 已启动 {script} PID={p.pid}")
+        print(f"[master] 已启动 {script} PID={p.pid}", flush=True)
     return procs
 
 
@@ -145,46 +147,48 @@ def cmd_run(path):
     if not os.path.exists(path):
         print(f"[master] 文件不存在: {path}")
         return 1
-    print("[master] ===== 阶段0 环境自检 =====")
-    subprocess.run([sys.executable, os.path.join(HERE, "preflight.py")])
-    print("[master] ===== 阶段1 基线快照 =====")
-    before = os.path.join(HERE, "_before.json")
-    subprocess.run([sys.executable, os.path.join(HERE, "sentinel.py"), "snapshot", before])
+    print("[master] ===== 阶段0 环境自检 =====", flush=True)
+    rt.run_script("preflight.py")
+    print("[master] ===== 阶段1 基线快照 =====", flush=True)
+    before = rt.state_path("_before.json")
+    rt.run_script("sentinel.py", "snapshot", before)
 
-    print("[master] ===== 阶段2 静态分析 =====")
+    print("[master] ===== 阶段2 静态分析 =====", flush=True)
     cmd_analyze(path)
 
-    print("[master] ===== 阶段3 启动防护 =====")
+    print("[master] ===== 阶段3 启动防护 =====", flush=True)
     procs = spawn_protection()
 
-    print("[master] ===== 阶段4 启动目标软件 =====")
+    print("[master] ===== 阶段4 启动目标软件 =====", flush=True)
     try:
         ext = os.path.splitext(path)[1].lower()
         if ext == ".py":
-            cmd = [sys.executable, path]
+            import shutil
+            real_py = shutil.which("python.exe") or shutil.which("python")
+            cmd = [real_py, path] if real_py and not rt.IS_FROZEN else rt.script_cmd(path)
         elif ext in (".bat", ".cmd"):
             cmd = ["cmd", "/c", path]
         else:
             cmd = [path]
-        p = subprocess.Popen(cmd)
-        print(f"[master] 目标已启动 PID={p.pid}")
+        p = subprocess.Popen(cmd, creationflags=rt.CREATE_NO_WINDOW if ext == ".py" else 0)
+        print(f"[master] 目标已启动 PID={p.pid}", flush=True)
     except Exception as e:
         print(f"[master] 启动失败: {e}")
         return 1
 
     time.sleep(4)
-    print("[master] ===== 阶段5 安装后快照 + diff =====")
-    after = os.path.join(HERE, "_after.json")
-    subprocess.run([sys.executable, os.path.join(HERE, "sentinel.py"), "snapshot", after])
-    subprocess.run([sys.executable, os.path.join(HERE, "sentinel.py"), "diff", before, after])
+    print("[master] ===== 阶段5 安装后快照 + diff =====", flush=True)
+    after = rt.state_path("_after.json")
+    rt.run_script("sentinel.py", "snapshot", after)
+    rt.run_script("sentinel.py", "diff", before, after)
 
     print("[master] ===== 阶段6 可疑进程嗅探(5s) =====", flush=True)
-    subprocess.run([sys.executable, os.path.join(HERE, "sentinel.py"), "sniff"])
+    rt.run_script("sentinel.py", "sniff")
 
     print("[master] ===== 阶段6b 加固层检查 =====", flush=True)
-    subprocess.run([sys.executable, os.path.join(HERE, "harden.py"), "scan"])
-    subprocess.run([sys.executable, os.path.join(HERE, "harden.py"), "probe"])
-    subprocess.run([sys.executable, os.path.join(HERE, "drvscan.py")])
+    rt.run_script("harden.py", "scan")
+    rt.run_script("harden.py", "probe")
+    rt.run_script("drvscan.py")
 
     print("[master] ===== 阶段7 生成报告 =====")
     cmd_report()
@@ -203,7 +207,7 @@ def cmd_report():
         found = helpers.get(name, [])
         print(f"    {name:<18} PID={found if found else '未运行'}")
     try:
-        subprocess.run([sys.executable, os.path.join(HERE, "protect_mine.py"), "--status"])
+        rt.run_script("protect_mine.py", "--status")
     except Exception as e:
         print(f"    状态查询失败: {e}")
     return 0
@@ -235,13 +239,11 @@ def cmd_protect():
 
 
 def cmd_status():
-    import subprocess as sp
-    return sp.run([sys.executable, os.path.join(HERE, "status.py")]).returncode
+    return rt.run_script("status.py").returncode
 
 
 def cmd_patch(rest):
-    import subprocess as sp
-    return sp.run([sys.executable, os.path.join(HERE, "patch_api.py")] + rest).returncode
+    return rt.run_script("patch_api.py", *rest).returncode
 
 
 def main():
@@ -249,8 +251,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "patch":
         return cmd_patch(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "tia_only":
-        return subprocess.run([sys.executable, os.path.join(HERE, "tia_only.py")]
-                              + sys.argv[2:]).returncode
+        return rt.run_script("tia_only.py", *sys.argv[2:], timeout=None).returncode
     ap = argparse.ArgumentParser(description="一键总控")
     sub = ap.add_subparsers(dest="cmd")
     p1 = sub.add_parser("analyze"); p1.add_argument("path")

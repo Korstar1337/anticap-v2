@@ -80,18 +80,27 @@ def main():
     for pid, name in util_proc.kill_helpers(allow=("undo.py",)):
         print(f"  已结束 PID={pid} {name}")
 
-    print("[undo] 步骤3：取消窗口护盾（affinity -> 0）")
+    print("[undo] 步骤3：还原已打桩的采集 API + 取消窗口护盾（affinity -> 0）")
+    try:
+        import patch_api
+        patch_api.restore()
+    except Exception as e:
+        print(f"  还原打桩 API 异常: {e}")
     n = 0
+    dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
     for hwnd, pid, name, aff in wins:
         if aff == WDA:
+            cloak = ctypes.c_ulong(0)
+            dwm.DwmSetWindowAttribute(hwnd, 13, ctypes.byref(cloak), 4)
             if inject_shield.inject_set_affinity(hwnd, verify=True, value=0):
                 n += 1
     print(f"  已取消 {n} 个窗口的护盾")
 
     print("[undo] 步骤4：清理临时文件")
+    import rt
     for f in ("demo_tmp.bmp", "_before.json", "_after.json", "_resident_state.json",
               "_patch_state.json"):
-        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), f)
+        p = rt.state_path(f)
         if os.path.exists(p):
             try:
                 os.remove(p)

@@ -50,7 +50,7 @@ import win32gui
 import win32process
 import psutil
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rt
 import inject_shield
 
 try:
@@ -136,7 +136,7 @@ def scan(allow, extra_allow=()):
             name = psutil.Process(pid).name().lower()
         except Exception:
             return True
-        if pid == os.getpid():
+        if pid == os.getpid() or rt.is_own_gui_proc(name):
             return True
         if name in SHELL:
             return True
@@ -217,12 +217,19 @@ def cmd_restore(allow, extra, only_ours=None):
     only_ours: 本脚本记录过的 (pid, hwnd) 集合；为 None 时恢复所有非白名单窗口。
     """
     rows = scan(allow, extra)
-    back = 0
+    targets = []
     for hwnd, pid, name, title, rect, a, is_allowed in rows:
         if is_allowed or a != WDA:
             continue
         if only_ours is not None and (pid, hwnd) not in only_ours:
             continue
+        targets.append((hwnd, pid, name))
+    # 必须先停掉装在这些窗口上的常驻自维持线程，否则 100ms 后护盾会被重新写回 0x11
+    if targets:
+        stopped = inject_shield.stop_resident(hwnds={t[0] for t in targets})
+        print("[tia_only] 已通知 %d 个常驻线程退出" % stopped)
+    back = 0
+    for hwnd, pid, name in targets:
         try:
             if inject_shield.inject_set_affinity(hwnd, verify=True, value=0, quiet=True):
                 back += 1
@@ -308,6 +315,8 @@ def run_event_loop(allow, extra, decoy, fog, applied, interval):
                     try:
                         name = psutil.Process(pid).name().lower()
                     except Exception:
+                        continue
+                    if rt.is_own_gui_proc(name):
                         continue
                     if name in SHELL:
                         continue

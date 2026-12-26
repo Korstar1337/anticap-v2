@@ -27,6 +27,7 @@ import win32process
 
 import inject_shield
 import harden
+import rt
 
 u = ctypes.WinDLL("user32", use_last_error=True)
 u.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
@@ -48,9 +49,7 @@ def helpers_running():
 def heal(missing):
     for script in missing:
         try:
-            p = subprocess.Popen(
-                [sys.executable, os.path.join(HERE, script)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            p = rt.spawn_script(script, log_name=script.replace(".py", "_heal.log"))
             print(f"[watch] 自愈: 已重启 {script} PID={p.pid}", flush=True)
         except Exception as e:
             print(f"[watch] 自愈失败 {script}: {e}")

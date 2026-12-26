@@ -35,6 +35,7 @@ import sys
 import psutil
 
 import inject_shield as inj
+import rt
 
 k = ctypes.WinDLL("kernel32", use_last_error=True)
 k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -55,7 +56,7 @@ k.GetProcAddress.argtypes = [wintypes.HMODULE, wintypes.LPCSTR]
 k.GetProcAddress.restype = wintypes.LPVOID
 
 PAGE_EXECUTE_READWRITE = 0x40
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_patch_state.json")
+STATE_FILE = rt.state_path("_patch_state.json")
 
 STUBS = {
     "zero": bytes([0x31, 0xC0, 0xC3]),
@@ -115,21 +116,12 @@ def _target_addr(pid, modname, funcname):
 
 
 def _load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return []
-    return []
+    data = rt.load_json(STATE_FILE, [])
+    return data if isinstance(data, list) else []
 
 
 def _save_state(data):
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=1)
-    except Exception:
-        pass
+    rt.save_json_atomic(STATE_FILE, data)
 
 
 def _proc_name(pid):
@@ -171,8 +163,8 @@ def apply_preset(pid, preset, dry_run=False):
         print(f"[patch] OpenProcess 失败 err={ctypes.get_last_error()}")
         return 1
 
-    state = _load_state()
     done = 0
+    new_entries = []
     try:
         for mod, fn, stub in PRESETS[preset]:
             addr = _target_addr(pid, mod, fn)
@@ -200,18 +192,22 @@ def apply_preset(pid, preset, dry_run=False):
             if not ok:
                 print(f"  [x] {mod}!{fn}: WriteProcessMemory 失败 err={ctypes.get_last_error()}")
                 continue
-            # 去重：同一 (pid, addr) 只保留第一次的原始字节，否则重复打桩会
-            # 把「已打桩的字节」存成 orig，restore 时无法还原真正原样
-            state = [e for e in state if not (e["pid"] == pid and e["addr"] == addr)]
-            state.append({"pid": pid, "name": name, "module": mod, "func": fn,
-                          "addr": addr, "orig": orig_hex})
+            new_entries.append({"pid": pid, "name": name, "module": mod, "func": fn,
+                                "addr": addr, "orig": orig_hex})
             done += 1
             already = orig_hex == stub_bytes.hex()
             print(f"  [ok] {mod}!{fn} @ {hex(addr)} "
                   f"{'已是桩（保持原字节）' if already else '已打桩'} ({stub})")
     finally:
         k.CloseHandle(h)
-    _save_state(state)
+    if new_entries and not dry_run:
+        with rt.state_lock():
+            state = _load_state()
+            for e in new_entries:
+                # 去重：同一 (pid, addr) 只保留第一次写入的原始字节
+                state = [x for x in state if not (x["pid"] == e["pid"] and x["addr"] == e["addr"])]
+                state.append(e)
+            _save_state(state)
     print(f"[patch] preset={preset} 完成: {done} 个函数"
           f"{'（dry-run 未改动）' if dry_run else ''}")
     return 0 if done or dry_run else 1
