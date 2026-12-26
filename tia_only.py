@@ -1,43 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-tia_only.py —— 排除模式：只让博途(TIA Portal)被录屏/监控看到，其余窗口一律隐藏。
+tia_only.py —— 排除模式：只让白名单软件被录屏/监控看到，其余窗口一律隐藏。
 
-与仓库现有 shield.py / protect_mine.py（保护【指定】窗口）方向相反：
-本脚本保护【除白名单外的所有】窗口，白名单内窗口保持正常可见。
-
-原理：
-  1) 枚举所有可见顶层窗口；
-  2) 白名单窗口（博途）跳过，不动 —— 录屏方能正常看到它；
-  3) 其余窗口用远程线程注入，让目标进程自己设 WDA_EXCLUDEFROMCAPTURE，
-     使 GDI BitBlt / PrintWindow / 桌面复制 / Desktop Duplication 抓到该区域时
-     看到的是背景而非窗口内容；
-  4) 加 --fog 时额外把标题改成诱饵，让对方的窗口标题/切换日志失真。
-
-为什么必须注入：外部进程对高完整性窗口直接调 SetWindowDisplayAffinity
-会被 UIPI 拒绝(error=5)。本机实测：8/8 个第三方窗口全部 ERR5，
-而注入后 100% 成功。
-
-注意事项：
-  - 只能防用户态抓屏（BitBlt / PrintWindow / Desktop Duplication / DWM 缩略图）。
-    内核驱动直接读帧缓冲、或硬件采集卡不在覆盖范围内，可用 drvscan.py 检测。
-  - 系统外壳窗口（任务栏/桌面/输入法）刻意跳过，隐藏它们会导致桌面异常。
-  - --restore 只恢复本脚本施加的护盾，不动 protect_mine.py 等其他工具装的护盾。
-
-守护模式（默认）：
-  事件驱动 —— SetWinEventHook(EVENT_OBJECT_CREATE / EVENT_OBJECT_SHOW) 感知
-  新窗口并即时补护盾，轮询仅作兜底。实测新窗口从创建到补上护盾约 95 ms，
-  而纯轮询（--interval 3000）下最长有 3 秒裸露期。
+行为约定（与其它模块互不抢状态）：
+  - 白名单窗口完全不动（不会主动清掉 protect_mine 等其它工具给白名单装的护盾）；
+  - 只把「由本脚本从非 WDA 改成 WDA」的窗口记入 _tia_only_state.json；
+  - --restore 只恢复本脚本记录过的窗口与标题，绝不动其它工具装的护盾；
+  - --fog 改标题前先持久化原始标题，--restore 与 undo 都能还原。
 
 用法：
-  python tia_only.py --status              只读查看当前状态
-  python tia_only.py --once                施加一次
-  python tia_only.py                       事件驱动守护（默认，推荐）
-  python tia_only.py --no-watch            回退到纯轮询守护
-  python tia_only.py --keep "微信,claude"  额外保留这些程序不隐藏
-  python tia_only.py --decoy "系统空闲进程"  诱饵标题
-  python tia_only.py --fog                 同时改标题为诱饵
-  python tia_only.py --restore             全部恢复
+  python tia_only.py --status
+  python tia_only.py --once
+  python tia_only.py                       事件驱动守护（默认）
+  python tia_only.py --no-watch
+  python tia_only.py --keep "微信,chrome" --fog --decoy "系统空闲进程"
+  python tia_only.py --restore
 """
 import argparse
 import ctypes
@@ -50,7 +28,7 @@ import win32gui
 import win32process
 import psutil
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rt
 import inject_shield
 
 try:
@@ -64,7 +42,6 @@ u.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DW
 u.GetWindowDisplayAffinity.restype = wintypes.BOOL
 WDA = 0x11
 
-# ---- 事件驱动：SetWinEventHook 感知新窗口创建/显示 ----
 EVENT_OBJECT_CREATE = 0x8000
 EVENT_OBJECT_SHOW = 0x8002
 OBJID_WINDOW = 0
@@ -82,7 +59,6 @@ u.SetWinEventHook.argtypes = [
 ]
 u.SetWinEventHook.restype = HWINEVENTHOOK
 u.UnhookWinEvent.argtypes = [HWINEVENTHOOK]
-# 消息循环必须显式声明 argtypes，否则 64 位 HWND/LPARAM 会被 c_int 截断
 u.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
                            wintypes.UINT, wintypes.UINT, wintypes.UINT]
 u.PeekMessageW.restype = wintypes.BOOL
@@ -91,16 +67,12 @@ u.TranslateMessage.restype = wintypes.BOOL
 u.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
 u.DispatchMessageW.restype = ctypes.c_ssize_t
 
-# 白名单：这些程序的窗口【保持可见】，录屏能看到
-# 匹配方式是「进程名包含关键字」，所以只放足够具体的名字：
-# 不放裸 "portal"，否则任何名字含 portal 的无关进程都会被误判为博途。
 DEFAULT_ALLOW = (
-    "siemens.automation.portal",   # 博途 TIA Portal 主程序
-    "siemens.automation",          # 博途相关组件（Help Viewer / ETW 等）
-    "tiamcpserver",                # 博途 MCP 服务
+    "siemens.automation.portal",
+    "siemens.automation",
+    "tiamcpserver",
 )
 
-# 系统外壳类窗口不应隐藏（隐藏会导致任务栏/桌面异常）
 SHELL = (
     "explorer.exe", "textinputhost.exe", "applicationframehost.exe",
     "shellexperiencehost.exe", "startmenuexperiencehost.exe",
@@ -108,6 +80,88 @@ SHELL = (
     "sihost.exe", "ctfmon.exe", "runtimebroker.exe", "systemsettings.exe",
     "lockapp.exe", "logonui.exe",
 )
+
+STATE_FILE = rt.state_path("_tia_only_state.json")
+
+
+def _state_rw(mutator):
+    with rt.state_lock():
+        st = rt.load_json(STATE_FILE, {})
+        if not isinstance(st, dict):
+            st = {}
+        if not isinstance(st.get("applied"), dict):
+            st["applied"] = {}
+        if not isinstance(st.get("titles"), dict):
+            st["titles"] = {}
+        ret = mutator(st)
+        rt.save_json_atomic(STATE_FILE, st)
+        return ret
+
+
+def _record_applied(pid, hwnd):
+    def _m(st):
+        st["applied"][f"{int(pid)}:{int(hwnd)}"] = {"pid": int(pid), "hwnd": int(hwnd)}
+    _state_rw(_m)
+
+
+def _load_own_applied_set():
+    st = rt.load_json(STATE_FILE, {})
+    out = set()
+    if isinstance(st, dict) and isinstance(st.get("applied"), dict):
+        for v in st["applied"].values():
+            try:
+                if isinstance(v, dict):
+                    out.add((int(v["pid"]), int(v["hwnd"])))
+                else:
+                    p, h = v.split(":", 1)
+                    out.add((int(p), int(h)))
+            except Exception:
+                pass
+    return out
+
+
+def _apply_tia_fog(hwnd, decoy):
+    if not decoy:
+        return
+    try:
+        cur = win32gui.GetWindowText(hwnd)
+        if not cur or cur == decoy:
+            return
+        def _m(st):
+            st["titles"].setdefault(str(int(hwnd)), str(cur))
+        _state_rw(_m)
+        win32gui.SetWindowText(hwnd, decoy)
+    except Exception:
+        pass
+
+
+def restore_titles():
+    """只恢复本模式记录过的原始窗口标题并清掉这些标题记录（不动窗口护盾）"""
+    st = rt.load_json(STATE_FILE, {})
+    titles = st.get("titles", {}) if isinstance(st, dict) and isinstance(st.get("titles"), dict) else {}
+    done = 0
+    done_keys = []
+    for k, orig in titles.items():
+        try:
+            hwnd = int(k)
+        except Exception:
+            continue
+        try:
+            if win32gui.IsWindow(hwnd) and orig is not None:
+                if win32gui.GetWindowText(hwnd) != str(orig):
+                    win32gui.SetWindowText(hwnd, str(orig))
+                done += 1
+                done_keys.append(str(k))
+        except Exception:
+            pass
+
+    def _m(cur):
+        for k in done_keys:
+            cur["titles"].pop(k, None)
+        return len(done_keys)
+    removed = _state_rw(_m) if done_keys else 0
+    print(f"[tia_only] 已恢复 {done} 个窗口标题（清记录 {removed}）", flush=True)
+    return done
 
 
 def aff(hwnd):
@@ -136,7 +190,7 @@ def scan(allow, extra_allow=()):
             name = psutil.Process(pid).name().lower()
         except Exception:
             return True
-        if pid == os.getpid():
+        if pid == os.getpid() or rt.is_own_gui_proc(name):
             return True
         if name in SHELL:
             return True
@@ -155,11 +209,11 @@ def cmd_status(allow, extra):
     others = [r for r in rows if not r[6]]
     print("[tia_only] 可见窗口 %d 个：白名单 %d，应隐藏 %d" % (len(rows), len(allowed), len(others)))
     print()
-    print("  --- 白名单（保持可见）---")
+    print("  --- 白名单（保持可见，完全不动）---")
     for hwnd, pid, name, title, rect, a, _ in allowed:
         print("    hwnd=%-9s PID=%-6s %-32s aff=%-3d %r" % (hwnd, pid, name[:32], a, title[:34]))
     if not allowed:
-        print("    (无 —— 博途未运行)")
+        print("    (无 —— 白名单程序未运行)")
     print()
     print("  --- 其余窗口（应被隐藏）---")
     hid = sum(1 for r in others if r[5] == WDA)
@@ -171,94 +225,107 @@ def cmd_status(allow, extra):
     return 0
 
 
-def apply(allow, extra, decoy="", fog=False, quiet=False, applied=None):
-    """施加护盾。applied 是 set，用于记录本脚本施加过的 (pid, hwnd)。"""
+def apply(allow, extra, decoy="", fog=False, quiet=False, applied=None, ours=None):
+    """施加护盾。applied 为本会话集合；ours 为已持久化由本模式施加的 (pid, hwnd) 集合。"""
     rows = scan(allow, extra)
     okc = failc = skip = 0
+    our_set = ours if ours is not None else (applied if applied is not None else set())
     for hwnd, pid, name, title, rect, a, is_allowed in rows:
         if is_allowed:
-            # 白名单：确保没有被误加护盾
-            if a == WDA:
-                inject_shield.inject_set_affinity(hwnd, verify=False, value=0, quiet=True)
+            # 白名单完全不动：不清别人装的盾，也不加本模式的盾
             skip += 1
             continue
         if a == WDA:
-            okc += 1
-            if applied is not None:
-                applied.add((pid, hwnd))
-            continue
-        try:
-            if inject_shield.inject_set_affinity(hwnd, verify=True, resident=True, quiet=quiet):
+            is_ours = ((pid, hwnd) in our_set) or (applied is not None and (pid, hwnd) in applied)
+            if is_ours:
+                # 本模式的窗口若常驻线程已死（如被外部停掉），自动补装常驻
+                try:
+                    if not inject_shield.has_live_resident(pid, hwnd):
+                        inject_shield.inject_set_affinity(hwnd, verify=False, value=WDA, resident=True, quiet=True)
+                except Exception:
+                    pass
                 okc += 1
-                if applied is not None:
-                    applied.add((pid, hwnd))
-                if fog and decoy:
-                    try:
-                        win32gui.SetWindowText(hwnd, decoy)
-                    except Exception:
-                        pass
             else:
+                # 其它工具（如 protect_mine）已装的护盾：不动也不认领
+                skip += 1
+        else:
+            try:
+                if inject_shield.inject_set_affinity(hwnd, verify=True, resident=True, quiet=quiet):
+                    okc += 1
+                    if applied is not None:
+                        applied.add((pid, hwnd))
+                    _record_applied(pid, hwnd)
+                    our_set.add((pid, hwnd))
+                else:
+                    failc += 1
+            except Exception as e:
+                if not quiet:
+                    print("  [x] %s PID=%d: %s" % (name, pid, e))
                 failc += 1
-        except Exception as e:
-            if not quiet:
-                print("  [x] %s PID=%d: %s" % (name, pid, e))
-            failc += 1
+        if fog and decoy:
+            _apply_tia_fog(hwnd, decoy)
     return okc, failc, skip, len(rows)
 
 
 def cmd_restore(allow, extra, only_ours=None):
-    """恢复护盾。
-
-    刻意【不调用】inject_shield.stop_resident()：它是全局操作，会停掉所有
-    常驻线程并删除 _resident_state.json —— 包括 protect_mine.py / watch.py /
-    harden.py guard 等其他工具装的护盾（harden.py probe 也踩过这个坑）。
-    这里只逐个把本脚本施加的窗口 affinity 归 0。
-
-    only_ours: 本脚本记录过的 (pid, hwnd) 集合；为 None 时恢复所有非白名单窗口。
-    """
-    rows = scan(allow, extra)
-    back = 0
-    for hwnd, pid, name, title, rect, a, is_allowed in rows:
-        if is_allowed or a != WDA:
-            continue
-        if only_ours is not None and (pid, hwnd) not in only_ours:
-            continue
+    """只恢复本模式施加的护盾与本模式改过的标题，不动其它工具装的护盾"""
+    if only_ours is None:
+        only_ours = _load_own_applied_set()
+    targets = []
+    for pid, hwnd in sorted(only_ours):
         try:
-            if inject_shield.inject_set_affinity(hwnd, verify=True, value=0, quiet=True):
+            if not win32gui.IsWindow(hwnd):
+                continue
+            _, cur_pid = win32process.GetWindowThreadProcessId(hwnd)
+            if cur_pid != pid:
+                continue
+            if aff(hwnd) == WDA:
+                targets.append((hwnd, pid, ""))
+        except Exception:
+            continue
+
+    if targets:
+        stopped = inject_shield.stop_resident(hwnds={t[0] for t in targets})
+        print("[tia_only] 已停止本模式窗口上的 %d 个常驻线程" % stopped)
+    back = 0
+    for hwnd, pid, _ in targets:
+        try:
+            ok = False
+            u.SetWindowDisplayAffinity(hwnd, 0)
+            if aff(hwnd) == 0:
+                ok = True
+            else:
+                ok = inject_shield.inject_set_affinity(hwnd, verify=True, value=0, quiet=True)
+            if ok:
                 back += 1
         except Exception as e:
-            print("  [x] %s PID=%d: %s" % (name, pid, e))
-    print("[tia_only] 已恢复 %d 个窗口" % back)
+            print("  [x] hwnd=%d PID=%d: %s" % (hwnd, pid, e))
+
+    restored_keys = {(p, h) for h, p, _ in targets}
+
+    def _m(st):
+        for k in list(st["applied"].keys()):
+            try:
+                ent = st["applied"][k]
+                p, h = (int(ent["pid"]), int(ent["hwnd"])) if isinstance(ent, dict) else tuple(int(x) for x in k.split(":", 1))
+                if (p, h) in only_ours and ((p, h) in restored_keys or not win32gui.IsWindow(h)):
+                    del st["applied"][k]
+            except Exception:
+                pass
+    _state_rw(_m)
+
+    print("[tia_only] 已恢复 %d 个本模式护盾窗口（未触碰其它工具的护盾）" % back)
+    restore_titles()
     return 0
 
 
-def run_event_loop(allow, extra, decoy, fog, applied, interval):
-    """事件驱动守护：SetWinEventHook 感知新窗口，秒级轮询降为兜底。
-
-    为什么需要：纯轮询（--interval 3000）下，新开的窗口在下一轮扫描前
-    有最长 3 秒的裸露期 —— 这段时间里录屏方能正常抓到它。
-    改用 EVENT_OBJECT_CREATE / EVENT_OBJECT_SHOW 事件驱动后，
-    本机实测新窗口从创建到补上护盾的延迟约 95 ms。
-
-    轮询仍然保留（interval 拉长）作为兜底：
-      - 事件在窗口已存在但被注入失败时不会重试；
-      - 某些进程创建窗口时不发事件（实测存在）。
-    """
-    # pending 用 set 去重：同一窗口的 CREATE 与 SHOW 会各来一次事件，
-    # 去重后避免重复入队与重复注入尝试。
+def run_event_loop(allow, extra, decoy, fog, applied, interval, ours=None):
     pending = set()
-    # 容量上限：注入单个窗口最坏要等远程线程超时（3 秒），期间若事件持续涌入，
-    # 无上限的队列会一直增长。加上限后超出的事件直接丢弃 —— 反正兜底轮询会覆盖。
     PENDING_MAX = 512
+    our_set = ours if ours is not None else set()
 
     @WINEVENTPROC
     def on_event(hook, event, hwnd, idObject, idChild, dwThread, dwTime):
-        # 回调内【只做最轻的判断】：过滤对象类型并记录 hwnd。
-        #
-        # 刻意不在这里调 IsWindow / IsWindowVisible / GetWindowText ——
-        # WinEvent 回调是在系统消息处理期间被调用的，在回调里做跨进程 Win32 调用
-        # 可能阻塞事件分发、甚至引发重入。这些检查全部推迟到主循环里做，
-        # 主循环有充足时间且不在回调上下文。
         if idObject != OBJID_WINDOW or idChild != CHILDID_SELF:
             return
         if not hwnd:
@@ -272,7 +339,7 @@ def run_event_loop(allow, extra, decoy, fog, applied, interval):
         0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
     if not hook:
         print("[tia_only] SetWinEventHook 失败，回退到纯轮询模式")
-        return run_poll_loop(allow, extra, decoy, fog, applied, interval)
+        return run_poll_loop(allow, extra, decoy, fog, applied, interval, ours=our_set)
 
     print("[tia_only] 事件驱动已启用（新窗口约 0.1 秒内补护盾），轮询兜底间隔 %d ms" % interval)
     print("[tia_only] Ctrl+C 退出")
@@ -280,22 +347,16 @@ def run_event_loop(allow, extra, decoy, fog, applied, interval):
     last_poll = time.time()
     try:
         while True:
-            # 处理消息队列，WinEvent 回调需要在这里被派发
             msg = wintypes.MSG()
             while u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                 u.TranslateMessage(ctypes.byref(msg))
                 u.DispatchMessageW(ctypes.byref(msg))
 
-            # 即时处理事件捕获到的新窗口。
-            # 这里是主循环而非回调上下文，可以安全做 Win32 调用与注入。
             if pending:
-                # 先取出再清空，避免处理过程中回调继续往集合里加。
                 batch = list(pending)
                 pending.clear()
                 for hwnd in batch:
-                    if not win32gui.IsWindow(hwnd):
-                        continue
-                    if not win32gui.IsWindowVisible(hwnd):
+                    if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
                         continue
                     if not win32gui.GetWindowText(hwnd).strip():
                         continue
@@ -309,29 +370,34 @@ def run_event_loop(allow, extra, decoy, fog, applied, interval):
                         name = psutil.Process(pid).name().lower()
                     except Exception:
                         continue
-                    if name in SHELL:
+                    if rt.is_own_gui_proc(name) or name in SHELL:
                         continue
                     if any(k in name for k in tuple(allow) + tuple(extra)):
                         continue
-                    if aff(hwnd) == WDA:
-                        applied.add((pid, hwnd))
-                        continue
-                    try:
-                        if inject_shield.inject_set_affinity(hwnd, verify=True, resident=True, quiet=True):
-                            applied.add((pid, hwnd))
-                            print("[tia_only] 事件触发补护盾: %s PID=%d hwnd=%d" % (name, pid, hwnd), flush=True)
-                    except Exception:
-                        pass
+                    cur_a = aff(hwnd)
+                    is_ours = ((pid, hwnd) in our_set) or ((pid, hwnd) in applied)
+                    if cur_a == WDA and not is_ours:
+                        continue  # 其它工具已加盾，不认领
+                    if cur_a != WDA:
+                        try:
+                            if inject_shield.inject_set_affinity(hwnd, verify=True, resident=True, quiet=True):
+                                applied.add((pid, hwnd))
+                                _record_applied(pid, hwnd)
+                                our_set.add((pid, hwnd))
+                                print("[tia_only] 事件触发补护盾: %s PID=%d hwnd=%d" % (name, pid, hwnd), flush=True)
+                        except Exception:
+                            pass
+                    if fog and decoy:
+                        _apply_tia_fog(hwnd, decoy)
 
-            # 兜底轮询
             now = time.time()
             if now - last_poll >= interval / 1000.0:
                 last_poll = now
                 tick += 1
                 okc, failc, skip, total = apply(allow, extra, decoy, fog,
-                                               quiet=True, applied=applied)
+                                               quiet=True, applied=applied, ours=our_set)
                 if tick == 1 or tick % 10 == 0:
-                    print("[tia_only] 心跳#%d 白名单保留 %d，已隐藏 %d，失败 %d（共 %d 窗口）"
+                    print("[tia_only] 心跳#%d 跳过/白名单 %d，已隐藏 %d，失败 %d（共 %d 窗口）"
                           % (tick, skip, okc, failc, total), flush=True)
 
             time.sleep(0.02)
@@ -342,31 +408,31 @@ def run_event_loop(allow, extra, decoy, fog, applied, interval):
     return 0
 
 
-def run_poll_loop(allow, extra, decoy, fog, applied, interval):
-    """纯轮询守护（事件驱动不可用时的回退）。"""
+def run_poll_loop(allow, extra, decoy, fog, applied, interval, ours=None):
     tick = 0
+    our_set = ours if ours is not None else set()
     try:
         while True:
             okc, failc, skip, total = apply(allow, extra, decoy, fog,
-                                           quiet=True, applied=applied)
+                                           quiet=True, applied=applied, ours=our_set)
             tick += 1
             if tick == 1 or tick % 10 == 0:
-                print("[tia_only] 心跳#%d  白名单保留 %d，已隐藏 %d，失败 %d（共 %d 窗口）"
+                print("[tia_only] 心跳#%d  跳过/白名单 %d，已隐藏 %d，失败 %d（共 %d 窗口）"
                       % (tick, skip, okc, failc, total), flush=True)
-            time.sleep(interval / 1000.0)
+            time.sleep(max(50, interval) / 1000.0)
     except KeyboardInterrupt:
         pass
     return 0
 
 
 def main():
-    ap = argparse.ArgumentParser(description="排除模式：只让博途可见，其余窗口隐藏")
+    ap = argparse.ArgumentParser(description="排除模式：只让白名单可见，其余窗口隐藏")
     ap.add_argument("--allow", default=",".join(DEFAULT_ALLOW),
-                    help="白名单进程名关键字（逗号分隔），保持可见")
+                    help="白名单进程名关键字（逗号分隔），保持可见且完全不动")
     ap.add_argument("--keep", default="",
                     help="额外保留的程序名关键字（逗号分隔）")
     ap.add_argument("--decoy", default="系统空闲进程")
-    ap.add_argument("--fog", action="store_true", help="同时把标题改成诱饵")
+    ap.add_argument("--fog", action="store_true", help="同时把标题改成诱饵（--restore 自动还原）")
     ap.add_argument("--interval", type=int, default=3000,
                     help="兜底轮询间隔毫秒（事件驱动模式下仅作兜底）")
     ap.add_argument("--once", action="store_true")
@@ -384,24 +450,25 @@ def main():
     if a.restore:
         return cmd_restore(allow, extra)
 
-    print("[tia_only] 白名单(保持可见): %s" % ", ".join(allow + extra))
-    print("[tia_only] 其余可见窗口全部隐藏（远程注入 WDA_EXCLUDEFROMCAPTURE）")
-    applied = set()
+    print("[tia_only] 白名单(保持可见不动): %s" % ", ".join(allow + extra))
+    print("[tia_only] 其余可见窗口隐藏（常驻 WDA 自维持，仅记录本模式施加的窗口）")
+    ours = _load_own_applied_set()
+    applied = set(ours)
 
     if a.once:
         okc, failc, skip, total = apply(allow, extra, a.decoy, a.fog,
-                                       quiet=True, applied=applied)
-        print("[tia_only] 白名单保留 %d，已隐藏 %d，失败 %d（共 %d 窗口）"
+                                       quiet=True, applied=applied, ours=ours)
+        print("[tia_only] 跳过/白名单 %d，已隐藏 %d，失败 %d（共 %d 窗口）"
               % (skip, okc, failc, total))
-        return 0
+        return 0 if failc == 0 else 1
 
     if a.no_watch:
-        run_poll_loop(allow, extra, a.decoy, a.fog, applied, a.interval)
+        run_poll_loop(allow, extra, a.decoy, a.fog, applied, a.interval, ours=ours)
     else:
-        run_event_loop(allow, extra, a.decoy, a.fog, applied, a.interval)
+        run_event_loop(allow, extra, a.decoy, a.fog, applied, a.interval, ours=ours)
 
     print("\n[tia_only] 已退出（常驻线程仍在目标进程里维持护盾）")
-    print("[tia_only] 恢复: python tia_only.py --restore")
+    print("[tia_only] 恢复本模式护盾与标题: --restore；全部恢复请用「一键全部恢复」")
     return 0
 
 

@@ -56,8 +56,36 @@ WHITELIST = (
     "firefox.exe", "code.exe", "explorer.exe", "svchost.exe", "python.exe",
     "pythonw.exe", "powershell.exe", "cmd.exe", "conhost.exe", "dwm.exe",
     "searchapp.exe", "shellexperiencehost.exe", "textinputhost.exe",
-    "startmenuexperiencehost.exe", "applicationframehost.exe",
+    "startmenuexperiencehost.exe", "applicationframehost.exe", "anticapv2.exe",
 )
+
+
+def suspicious_reasons(name, cmd):
+    """综合判定可疑监控特征：白名单只豁免进程名关键词，不豁免采集/抓屏命令行参数"""
+    n = (name or "").lower()
+    c = (cmd or "").lower()
+    if "anticap" in c:
+        return []
+    reasons = []
+    if n not in WHITELIST:
+        for kw in SUSPICIOUS_NAMES:
+            if kw in n:
+                reasons.append(f"name~{kw}")
+                break
+    for kw in SUSPICIOUS_CMDLINE:
+        if kw in c:
+            reasons.append(f"cmd~{kw}")
+            break
+    return reasons
+
+
+def _nonblack_pct(bits):
+    """按 32bpp 像素 BGR 三通道统计非纯黑像素占比（不把 alpha 通道当成非黑）"""
+    total_px = len(bits) // 4
+    if not total_px:
+        return 0.0
+    nb = sum(1 for b, g, r in zip(bits[0::4], bits[1::4], bits[2::4]) if (b or g or r))
+    return nb * 100.0 / total_px
 
 
 def target_windows():
@@ -117,7 +145,7 @@ def _is_covered(hwnd, x, y):
 
 
 def _printwindow_probe(hwnd):
-    """用 PrintWindow 抓目标窗口（不受遮挡影响），返回 (非黑占比, 尺寸)"""
+    """用 PrintWindow 抓目标窗口（不受遮挡影响），返回 (非黑像素占比%, (w, h))"""
     import win32ui
     l, t, r, b = win32gui.GetWindowRect(hwnd)
     w, h = max(1, r - l), max(1, b - t)
@@ -126,28 +154,43 @@ def _printwindow_probe(hwnd):
     saveDC = mfcDC.CreateCompatibleDC()
     bmp = win32ui.CreateBitmap()
     bmp.CreateCompatibleBitmap(mfcDC, w, h)
-    saveDC.SelectObject(bmp)
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
-    user32.PrintWindow.restype = wintypes.BOOL
-    user32.PrintWindow(hwnd, saveDC.GetSafeHdc(), 0)
-    bits = bmp.GetBitmapBits(True)
-    win32gui.DeleteObject(bmp.GetHandle())
-    saveDC.DeleteDC()
-    mfcDC.DeleteDC()
-    win32gui.ReleaseDC(hwnd, hwndDC)
-    total = len(bits)
-    nonblack = total - bits.count(0)
-    return (nonblack * 100.0 / total if total else 0), (w, h)
+    old_obj = saveDC.SelectObject(bmp)
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+        user32.PrintWindow.restype = wintypes.BOOL
+        if not user32.PrintWindow(hwnd, saveDC.GetSafeHdc(), 0x00000002):  # PW_RENDERFULLCONTENT
+            user32.PrintWindow(hwnd, saveDC.GetSafeHdc(), 0)
+        bits = bmp.GetBitmapBits(True)
+        return _nonblack_pct(bits), (w, h)
+    finally:
+        try:
+            if old_obj:
+                saveDC.SelectObject(old_obj)
+        except Exception:
+            pass
+        win32gui.DeleteObject(bmp.GetHandle())
+        saveDC.DeleteDC()
+        mfcDC.DeleteDC()
+        win32gui.ReleaseDC(hwnd, hwndDC)
+
+
+def _set_aff_fast(hwnd, val):
+    u.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    u.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    if u.SetWindowDisplayAffinity(hwnd, val):
+        time.sleep(0.08)
+        a = wintypes.DWORD()
+        if u.GetWindowDisplayAffinity(hwnd, ctypes.byref(a)) and a.value == val:
+            return True
+    return inject_shield.inject_set_affinity(hwnd, verify=True, value=val, quiet=True)
 
 
 def _probe_screen_diff(hwnd):
-    """差分判定：WDA_EXCLUDEFROMCAPTURE 的语义是「窗口从抓屏里消失」，
-    抓屏看到的是它后面的桌面，所以不能看黑不黑，要对比开关护盾前后是否一致。
+    """差分判定：只临时暂停【本窗口】的常驻护盾线程，结束后恢复原始 affinity 与常驻状态。
 
     返回 (shielded: bool|None, 说明)
     """
-    import inject_shield
     l, t, r, b = win32gui.GetWindowRect(hwnd)
     w, h = max(1, r - l), max(1, b - t)
     cx, cy = l + w // 4, t + h // 4
@@ -156,27 +199,48 @@ def _probe_screen_diff(hwnd):
     aff = wintypes.DWORD()
     u.GetWindowDisplayAffinity(hwnd, ctypes.byref(aff))
     cur = aff.value
-
-    # 常驻线程会每 100ms 把 affinity 重设为 0x11，差分期间必须先停掉，
-    # 否则"临时关护盾"立刻被改回，差分结果无意义
-    inject_shield.stop_resident()
-
-    # 采样1：当前状态（护盾开）
-    a1 = grab_screen_region(cx, cy, cw, ch)
-    # 采样2：临时关护盾
-    inject_shield.inject_set_affinity(hwnd, verify=False, value=0)
-    import time
-    time.sleep(0.2)
-    a2 = grab_screen_region(cx, cy, cw, ch)
-    # 恢复到差分前的原始状态
-    inject_shield.inject_set_affinity(hwnd, verify=False, value=cur)
-    time.sleep(0.2)
-
-    # WDA_EXCLUDEFROMCAPTURE 语义：窗口内容从抓屏中被排除，抓屏看到的是它后面的背景。
-    # 所以 护盾开(a1)=背景、护盾关(a2)=窗口内容；两者【不同】才说明护盾真的把窗口排除了。
     if cur != WDA:
         return None, "当前未开护盾（affinity=%d），无需做差分判定" % cur
-    if a1 != a2:
+
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    had_resident = inject_shield.has_live_resident(pid, hwnd)
+    # 只停被测窗口上的常驻线程，绝不影响其它已保护窗口
+    inject_shield.stop_resident(hwnds={hwnd})
+
+    # 第二采样区（中心附近），避免单点被小型悬浮遮挡物覆盖造成假阴性
+    cx2, cy2 = l + w * 3 // 8, t + h * 3 // 8
+    cw2, ch2 = max(1, w // 4), max(1, h // 4)
+    # 提升置顶顺序但不抢焦点
+    u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    u.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+    u.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004)  # RDW_INVALIDATE | RDW_UPDATENOW
+    time.sleep(0.15)
+
+    a1 = a1b = a2 = a2b = b""
+    try:
+        # 确保采样时护盾处于开启状态（差分开头只暂停常驻，不把已开的盾弄丢）
+        _set_aff_fast(hwnd, cur)
+        time.sleep(0.2)
+        a1 = grab_screen_region(cx, cy, cw, ch)
+        a1b = grab_screen_region(cx2, cy2, cw2, ch2)
+        _set_aff_fast(hwnd, 0)
+        u.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004)
+        time.sleep(0.35)
+        a2 = grab_screen_region(cx, cy, cw, ch)
+        a2b = grab_screen_region(cx2, cy2, cw2, ch2)
+    finally:
+        # 无论抓图是否异常，都恢复差分前的护盾状态与常驻线程
+        try:
+            if had_resident:
+                inject_shield.inject_set_affinity(hwnd, verify=False, value=cur, resident=True, quiet=True)
+            else:
+                _set_aff_fast(hwnd, cur)
+            time.sleep(0.2)
+        except Exception:
+            pass
+
+    if a1 != a2 or a1b != a2b:
         return True, "开关护盾后抓屏内容不同 -> 护盾确实把窗口排除在抓屏之外（生效）"
     return False, "开关护盾后抓屏内容一致 -> 护盾未生效，窗口仍出现在抓屏里（可能被绕过！）"
 
@@ -210,29 +274,19 @@ def cmd_probe():
 def cmd_scan():
     print("[scan] 扫描可疑采集/监控进程 ...")
     hits = []
-    for p in psutil.process_iter(["pid", "name", "exe", "cmdline", "username"]):
+    for p in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
         try:
+            pid = p.info["pid"]
+            if pid == os.getpid() or inject_shield.is_self_process(pid):
+                continue
             name = (p.info["name"] or "").lower()
             cmd = " ".join(p.info["cmdline"] or []).lower()
             exe = (p.info["exe"] or "").lower()
-            if name in WHITELIST:
+            if "anticap" in exe:
                 continue
-            if "anticap" in cmd or "anticap" in exe:
-                continue
-            score = 0
-            reasons = []
-            for kw in SUSPICIOUS_NAMES:
-                if kw in name:
-                    score += 2
-                    reasons.append(f"name~{kw}")
-                    break
-            for kw in SUSPICIOUS_CMDLINE:
-                if kw in cmd:
-                    score += 2
-                    reasons.append(f"cmd~{kw}")
-                    break
-            if score >= 2:
-                hits.append((score, p.info["pid"], p.info["name"],
+            reasons = suspicious_reasons(name, cmd)
+            if reasons:
+                hits.append((2 * len(reasons), pid, p.info["name"],
                              (p.info["exe"] or "")[:70], reasons))
         except Exception:
             pass
@@ -327,12 +381,12 @@ def cmd_guard(interval=2000):
         for hwnd, pid, name in wins:
             aff = wintypes.DWORD()
             u.GetWindowDisplayAffinity(hwnd, ctypes.byref(aff))
-            if aff.value == WDA:
-                done.add((pid, hwnd))
-                continue
-            if (pid, hwnd) in done:
-                done.discard((pid, hwnd))
             try:
+                if aff.value == WDA and (inject_shield.has_live_resident(pid, hwnd)
+                                         or inject_shield.get_resident_entry(pid, hwnd) is None):
+                    done.add((pid, hwnd))
+                    continue
+                done.discard((pid, hwnd))
                 if inject_shield.inject_set_affinity(hwnd, verify=True, resident=True):
                     done.add((pid, hwnd))
                     print(f"[guard] 补装常驻护盾 {name} PID={pid} hwnd={hwnd}", flush=True)

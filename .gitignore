@@ -12,3 +12,6 @@ demo_tmp.bmp
 *.err
 *.log
 *.dmp
+build/
+dist/
+_installer_tools/

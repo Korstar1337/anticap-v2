@@ -1,30 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-protect_mine.py —— 只保护「AI 界面 + 浏览器」的专用入口（常驻线程版，零重复注入）
+protect_mine.py —— 只保护指定进程的专用入口（常驻线程版，每窗口最多一个存活常驻）
 
-原理：外部进程对浏览器/AI 窗口调 SetWindowDisplayAffinity 会被 UIPI 拒绝(err=5)，
-      所以用远程线程注入让目标进程自己设 WDA_EXCLUDEFROMCAPTURE。
-安全设计（防止把目标进程搞崩）：
-  1. 每个窗口只注入一次，装一个常驻循环线程（Sleep 100ms 自维持护盾）；
-  2. 之后每轮只读 GetWindowDisplayAffinity 检查，不再重复注入；
-  3. 目标进程重启（PID 变了）才重新注入一次；
-  4. 退出时通过 stopFlag 让常驻线程优雅退出，并释放远程内存。
+安全设计：
+  1. 每个窗口只装一个常驻线程，之后只读检查 + 常驻线程活性检查；
+  2. 常驻线程意外死亡但护盾值还在时也能检测到并补装；
+  3. --fog 子进程独立写日志文件（不共享 stdout 管道导致 GUI 读取卡死），
+     退出时用 rt.stop_popen 整树回收（冻结模式不会留下内层 fog 孤儿进程）。
 
-默认目标：DeepSeek Harness.exe（AI 界面）、msedge.exe（浏览器）
 用法：
-  python protect_mine.py                  # 守护（每个窗口只注入一次）
-  python protect_mine.py --interval 2000  # 只读检查间隔毫秒
+  python protect_mine.py
+  python protect_mine.py --interval 2000
   python protect_mine.py --names "DeepSeek Harness,msedge,chrome"
-  python protect_mine.py --fog            # 额外开启窗口切换标题迷雾
-  python protect_mine.py --once           # 设一次就退出
-  python protect_mine.py --status         # 只读查看护盾状态
-  python protect_mine.py --cleanup        # 通知所有常驻线程退出
+  python protect_mine.py --fog --decoy "系统空闲进程"
+  python protect_mine.py --once
+  python protect_mine.py --status
+  python protect_mine.py --cleanup
 """
 import argparse
 import ctypes
 from ctypes import wintypes
-import os
 import sys
 import time
 
@@ -33,6 +29,7 @@ import win32process
 import psutil
 
 import inject_shield
+import rt
 
 try:
     import dpi_aware
@@ -47,7 +44,6 @@ DEFAULT_NAMES = ["DeepSeek Harness", "msedge"]
 
 
 def target_windows(names):
-    """每个目标 PID 只选自适应打分最高的主窗口"""
     import winpick
     return winpick.pick_all_main(names)
 
@@ -70,7 +66,7 @@ def status(names):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="只保护 AI 界面与浏览器（常驻线程版）")
+    ap = argparse.ArgumentParser(description="定向保护（常驻线程版）")
     ap.add_argument("--names", default="")
     ap.add_argument("--interval", type=int, default=2000)
     ap.add_argument("--fog", action="store_true")
@@ -82,43 +78,45 @@ def main():
 
     if args.cleanup:
         n = inject_shield.stop_resident()
-        print(f"[protect_mine] 已通知 {n} 个常驻线程退出")
+        print(f"[protect_mine] 已停止 {n} 个常驻线程并回收远程内存")
         return 0
 
     names = [n.strip() for n in args.names.split(",") if n.strip()] if args.names else DEFAULT_NAMES
+    interval = max(100, int(args.interval))
 
     if args.status:
         status(names)
         return 0
 
-    here = os.path.dirname(os.path.abspath(__file__))
     fog_proc = None
-    done = set()  # (pid, hwnd) 已装常驻线程的窗口，绝不重复注入
+    done = set()
+    last_wins = []
+    okc = 0
     print(f"[protect_mine] 定向保护: {', '.join(names)}")
-    print("[protect_mine] 模式: 每个窗口只注入一次（常驻线程自维持），之后只读检查")
+    print("[protect_mine] 模式: 每窗口最多一个常驻线程自维持 + 活性检查")
     try:
         if args.fog:
-            import subprocess
-            fog_proc = subprocess.Popen([
-                sys.executable, os.path.join(here, "fog.py"),
+            fog_proc = rt.spawn_script(
+                "fog.py",
                 "--name", ",".join(names), "--decoy", args.decoy,
-                "--interval", str(args.interval),
-            ])
-            print(f"[protect_mine] 已启动切换迷雾 fog.py (PID={fog_proc.pid})")
+                "--interval", str(interval), log_name="fog_pm.log")
+            print(f"[protect_mine] 已启动切换迷雾 fog.py (PID={fog_proc.pid}，日志见 logs\\fog_pm.log)", flush=True)
 
         tick = 0
         while True:
             wins = target_windows(names)
+            last_wins = wins
             okc = 0
             for hwnd, pid, n in wins:
                 a = get_affinity(hwnd)
                 if a == WDA:
-                    okc += 1
-                    done.add((pid, hwnd))
-                    continue
-                if (pid, hwnd) in done:
-                    # 已装常驻线程但护盾没了（可能被对方程序重置），重新装一次
-                    done.discard((pid, hwnd))
+                    # 若已有常驻状态记录但线程死了，补装；其它非本进程装的非 WDA 护盾不打扰
+                    if inject_shield.get_resident_entry(pid, hwnd) is not None and not inject_shield.has_live_resident(pid, hwnd):
+                        done.discard((pid, hwnd))
+                    else:
+                        okc += 1
+                        done.add((pid, hwnd))
+                        continue
                 try:
                     if inject_shield.inject_set_affinity(hwnd, verify=True, resident=True):
                         okc += 1
@@ -131,18 +129,16 @@ def main():
                 print(f"[protect_mine] 心跳#{tick} {okc}/{len(wins)} 个窗口受护盾保护", flush=True)
             if args.once:
                 break
-            time.sleep(args.interval / 1000.0)
+            time.sleep(interval / 1000.0)
     except KeyboardInterrupt:
         pass
     finally:
-        if fog_proc and fog_proc.poll() is None:
-            fog_proc.terminate()
-            try:
-                fog_proc.wait(timeout=3)
-            except Exception:
-                fog_proc.kill()
+        if fog_proc is not None:
+            rt.stop_popen(fog_proc, timeout=3.0)
         print("\n[protect_mine] 已退出（常驻线程仍在目标进程里维持护盾，"
-              "用 --cleanup 或 undo.py 停止）")
+              "用 --cleanup 或「一键全部恢复」彻底取消）")
+    if args.once:
+        return 0 if (last_wins and okc == len(last_wins)) else 1
     return 0
 
 

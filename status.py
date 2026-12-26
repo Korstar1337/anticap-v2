@@ -103,7 +103,8 @@ def collect():
 
     # patch 状态
     try:
-        pf = os.path.join(HERE, "_patch_state.json")
+        import rt
+        pf = rt.state_path("_patch_state.json")
         if os.path.exists(pf):
             data["patch_state"] = json.load(open(pf, encoding="utf-8"))
     except Exception:
