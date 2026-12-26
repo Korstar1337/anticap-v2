@@ -36,7 +36,7 @@ PAGE_META = [
 
 
 class ScrollFrame:
-    """自适应宽度的纵向滚动页面容器，body 为内容放置区"""
+    """自适应宽度的纵向滚动页面容器，body 为内容放置区（滚轮由 GUI 全局路由统一分发）"""
 
     def __init__(self, master):
         self.outer = tk.Frame(master, bg=C_BG)
@@ -49,13 +49,11 @@ class ScrollFrame:
         self.outer.columnconfigure(0, weight=1)
 
         self.body = tk.Frame(self.canvas, bg=C_BG)
+        for w in (self.outer, self.canvas, self.body):
+            w._anticap_sf = self
         self.win_id = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
         self.body.bind("<Configure>", self._on_body_cfg)
         self.canvas.bind("<Configure>", self._on_canvas_cfg)
-        self.outer.bind("<Enter>", self._bind_wheel)
-        self.outer.bind("<Leave>", self._unbind_wheel)
-        self.canvas.bind("<Enter>", self._bind_wheel)
-        self.canvas.bind("<Leave>", self._unbind_wheel)
 
     def _on_body_cfg(self, _e=None):
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
@@ -63,24 +61,15 @@ class ScrollFrame:
     def _on_canvas_cfg(self, e):
         self.canvas.itemconfigure(self.win_id, width=e.width)
 
-    def _bind_wheel(self, _e=None):
-        self.canvas.bind_all("<MouseWheel>", self._on_wheel)
-
-    def _unbind_wheel(self, _e=None):
-        try:
-            self.canvas.unbind_all("<MouseWheel>")
-        except Exception:
-            pass
-
-    def _on_wheel(self, e):
+    def scroll_units(self, delta):
         try:
             first, last = self.canvas.yview()
-            delta = -1 * int(e.delta / 120)
             if (delta < 0 and first <= 0.0) or (delta > 0 and last >= 1.0):
-                return
+                return False
             self.canvas.yview_scroll(delta * 3, "units")
+            return True
         except Exception:
-            pass
+            return False
 
 
 def sync_tree(tree, rows, ids, tag_lists=None):
@@ -119,7 +108,7 @@ class TaskManager:
 
     def __init__(self, event_queue):
         self.q = event_queue
-        self.items = {}   # key -> dict(proc, title, script, start, kind)
+        self.items = {}
         self._lock = threading.Lock()
 
     def is_running(self, key):
@@ -129,12 +118,23 @@ class TaskManager:
                 return True
             return False
 
+    def get(self, key):
+        with self._lock:
+            return self.items.get(key)
+
+    def pop_if_match(self, key, pid):
+        with self._lock:
+            info = self.items.get(key)
+            if info and info["proc"].pid == pid:
+                del self.items[key]
+
     def start(self, key, title, script, args, kind="daemon", unique=True, timeout=None):
         with self._lock:
             if unique and key in self.items and self.items[key]["proc"].poll() is None:
                 old_pid = self.items[key]["proc"].pid
                 self.q.put(("log", f"[{title}] 任务已在运行中 (PID={old_pid})，无需重复启动。\n", "WARN"))
                 return None
+            self.items.pop(key, None)
         try:
             p = rt.spawn_script(script, *args, pipe=True)
         except Exception as e:
@@ -169,6 +169,10 @@ class TaskManager:
                     rc = proc.wait(timeout=3)
                 except Exception:
                     rc = proc.poll()
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
             self.q.put(("task_exit", (key, proc.pid, rc, title), None))
 
     def stop(self, key):
@@ -179,31 +183,39 @@ class TaskManager:
         p = info["proc"]
         if p.poll() is None:
             rt.stop_popen(p, timeout=3.0)
-        self.q.put(("log", f"[{info['title']}] 已结束进程 PID={p.pid}\n", "WARN"))
+        self.pop_if_match(key, p.pid)
+        self.q.put(("log", f"[{info['title']}] 已结束进程树 PID={p.pid}\n", "WARN"))
         self.q.put(("tasks_changed", None, None))
         return True
 
     def stop_script(self, script_basename):
-        """结束所有指定脚本的运行实例（含面板重启前遗留的 helper）"""
-        killed = []
-        try:
-            for pid, script in util_proc.list_helpers():
-                if script.lower() == script_basename.lower():
-                    try:
-                        import psutil
-                        psutil.Process(pid).kill()
-                        killed.append(pid)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+        """结束所有指定脚本的运行实例（批量停止进程树，含内层 worker 与其子进程，去重 PID）"""
+        sl = script_basename.lower()
+        popens = []
+        tracked_pids = set()
         with self._lock:
             for key, info in list(self.items.items()):
-                if info["script"].lower() == script_basename.lower() and info["proc"].poll() is None:
-                    pid = info["proc"].pid
-                    rt.stop_popen(info["proc"], timeout=3.0)
-                    killed.append(pid)
-        return killed
+                if info["script"].lower() == sl and info["proc"].poll() is None:
+                    popens.append((key, info["proc"]))
+                    tracked_pids.add(info["proc"].pid)
+        helper_pids = []
+        try:
+            for pid, script in util_proc.list_helpers():
+                if script.lower() == sl and pid not in tracked_pids:
+                    helper_pids.append(pid)
+        except Exception:
+            pass
+        all_pids = list(tracked_pids) + helper_pids
+        if all_pids:
+            rt.stop_pids(all_pids, timeout=3.0)
+        for key, p in popens:
+            try:
+                p.wait(timeout=1.0)
+            except Exception:
+                pass
+            self.pop_if_match(key, p.pid)
+        self.q.put(("tasks_changed", None, None))
+        return all_pids
 
 
 class AntiCapGUI:
@@ -249,6 +261,7 @@ class AntiCapGUI:
         self._build_pages()
         self._build_log_console()
         self.show_page("dashboard")
+        self.root.bind_all("<MouseWheel>", self._on_global_wheel)
 
         self.root.after(80, self._drain_queue)
         self.root.after(250, self._kick_status_poll)
@@ -481,6 +494,34 @@ class AntiCapGUI:
             self.mid_paned.add(self.log_panel_widget, stretch="never", minsize=S(110))
             self.root.after(50, self._init_sash_pos)
 
+    def _on_global_wheel(self, e):
+        """滚轮全局路由：页面任意子控件（卡片/标签/按钮/输入框）上方都能滚页面；日志框/表格上方只滚控件自身"""
+        cur = getattr(e, "widget", None)
+        target_sf = None
+        for _ in range(80):
+            if cur is None:
+                break
+            try:
+                if cur is self.log_text or cur.winfo_class() == "Treeview":
+                    return None
+            except Exception:
+                pass
+            sf = getattr(cur, "_anticap_sf", None)
+            if sf is not None:
+                target_sf = sf
+                break
+            try:
+                cur = cur.master
+            except Exception:
+                cur = None
+        if target_sf is None:
+            return None
+        delta = e.delta or 0
+        if delta == 0:
+            return None
+        target_sf.scroll_units(-1 * int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1))
+        return "break"
+
     # ---------------------------------------------------------- log utils
     def log_line(self, a, b=None, c=None):
         valid_tags = {"INFO", "OK", "ERR", "WARN", "CMD", "DIM"}
@@ -559,17 +600,16 @@ class AntiCapGUI:
 
     # -------------------------------------------------------- self shield
     def toggle_self_shield(self):
+        self._sync_self_shield_state()
         self.root.update_idletasks()
         hwnd = ctypes.windll.user32.GetAncestor(self.root.winfo_id(), 2)
         if not hwnd:
             hwnd = self.root.winfo_id()
         target = 0 if self.self_shield else 0x11
+        ctypes.set_last_error(0)
         ok = ctypes.windll.user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), wintypes.DWORD(target))
         if ok:
-            self.self_shield = not self.self_shield
-            self.btn_self_shield.configure(text=f"本窗防截屏: {'开' if self.self_shield else '关'}",
-                                           bg=C_GREEN_BG if self.self_shield else "#131E33",
-                                           fg=C_GREEN if self.self_shield else "#AFC1DE")
+            self._sync_self_shield_state()
             self.log_line("[本窗护盾]", f"控制台窗口 WDA={hex(target)} 设置成功（对截图/录屏呈黑）" if self.self_shield else "本窗防截屏已关闭", "OK")
         else:
             err = ctypes.get_last_error()
@@ -577,40 +617,55 @@ class AntiCapGUI:
 
     # --------------------------------------------------------- task ops
     def stop_script_group(self, script, label):
-        killed = self.tasks.stop_script(script)
-        self.log_line(f"[{label}]", f"已停止 {len(killed)} 个进程{f' (PID: {killed})' if killed else '（当前没有运行中的该守护）'}", "WARN" if killed else "INFO")
-        self.root.after(300, self.refresh_tasks_table)
+        self.log_line(f"[{label}]", "正在后台停止匹配进程树…", "INFO")
+
+        def work():
+            killed = self.tasks.stop_script(script)
+            msg = f"已停止 {len(killed)} 个进程{f' (PID: {killed})' if killed else '（当前没有运行中的该守护）'}"
+            self.q.put(("log", f"[{label}] {msg}\n", "WARN" if killed else "INFO"))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def stop_all_helpers(self):
-        cnt = 0
-        try:
-            for pid, script in util_proc.list_helpers():
+        self.log_line("[任务中心]", "正在后台停止守护与托管后台任务…", "INFO")
+
+        def work():
+            pids = set()
+            try:
+                pids.update(pid for pid, _ in util_proc.stop_helpers(daemons_only=True, timeout=3.0))
+            except Exception as e:
+                self.q.put(("log", f"[任务中心] 停止守护异常: {e}\n", "ERR"))
+            tracked = []
+            with self.tasks._lock:
+                for key, info in list(self.tasks.items.items()):
+                    if info["proc"].poll() is None:
+                        tracked.append((key, info["proc"]))
+            t_pids = [p.pid for _, p in tracked]
+            if t_pids:
+                rt.stop_pids(t_pids, timeout=3.0)
+                pids.update(t_pids)
+            for key, p in tracked:
                 try:
-                    import psutil
-                    psutil.Process(pid).kill()
-                    cnt += 1
+                    p.wait(timeout=1.0)
                 except Exception:
                     pass
-        except Exception as e:
-            self.log_line("[任务中心]", f"停止守护异常: {e}", "ERR")
-        with self.tasks._lock:
-            for key, info in list(self.tasks.items.items()):
-                if info["proc"].poll() is None:
-                    pid = info["proc"].pid
-                    rt.stop_popen(info["proc"], timeout=3.0)
-                    cnt += 1
-        self.log_line("[任务中心]", f"已结束 {cnt} 个守护/后台进程（目标进程内的常驻自维持线程请用「一键全部恢复」清理）", "WARN")
-        self.root.after(300, self.refresh_tasks_table)
+                self.tasks.pop_if_match(key, p.pid)
+            self.q.put(("log", f"[任务中心] 已结束 {len(pids)} 个守护/后台进程树"
+                              "（目标进程内已注入的常驻线程/API 打桩请用「一键全部恢复」还原）\n", "WARN"))
+            self.q.put(("tasks_changed", None, None))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def confirm_undo_all(self):
         ok = messagebox.askyesno(
             "一键全部恢复确认",
-            "将执行完整撤销（自动还原现场）：\n"
-            "1. 通知所有常驻护盾线程退出并释放远程内存\n"
-            "2. 结束全部防护/守护 worker 进程（不杀本控制台）\n"
-            "3. 还原所有已打桩的采集 API 原始字节\n"
-            "4. 恢复全部被隐藏窗口（affinity 归 0、解除 DWM 隐藏）\n"
-            "5. 清理临时状态文件（另附窗口标题还原）\n\n确定执行吗？",
+            "将执行完整撤销（自动还原现场，保留你的基线快照文件）：\n"
+            "1. 切回 Default 桌面并结束防护/守护 worker（不杀本控制台与调用方祖先）\n"
+            "2. 安全通知常驻护盾线程退出、确认退出后释放远程内存\n"
+            "3. 还原所有已打桩采集 API 的原始字节\n"
+            "4. 恢复 fog 与白名单迷雾改过的全部原始窗口标题\n"
+            "5. 取消窗口护盾并解除 DWM 隐藏（含不可见窗口，按首次记录还原）\n"
+            "6. 清空 Hook DLL 过滤配置并清理临时状态记录\n\n确定执行吗？",
             parent=self.root,
         )
         if not ok:
@@ -618,22 +673,34 @@ class AntiCapGUI:
         self.log_line("[一键恢复]", "开始执行完整撤销流程…", "CMD")
 
         def worker():
-            # 先额外还原 fog 标题
             try:
-                r = rt.run_script("fog.py", "--restore-all", timeout=30, capture=True)
-                out = (r.stdout or "").strip()
-                if out:
-                    self.q.put(("log", f"[标题还原] {out}\n", "OK"))
+                r = rt.run_script("undo.py", timeout=150, capture=True)
+                for ln in (r.stdout or "").splitlines():
+                    self.q.put(("log", f"[undo] {ln}\n", None))
+                if r.stderr:
+                    self.q.put(("log", f"[undo stderr] {r.stderr[:500]}\n", "WARN"))
+                self.q.put(("log", f"[一键恢复] 完成，返回码={r.returncode}\n",
+                            "OK" if r.returncode == 0 else "WARN"))
+                self.q.put(("undo_done", r.returncode, None))
             except Exception as e:
-                self.q.put(("log", f"[标题还原] 跳过: {e}\n", "WARN"))
-            r = rt.run_script("undo.py", timeout=120, capture=True)
-            for ln in (r.stdout or "").splitlines():
-                self.q.put(("log", f"[undo] {ln}\n", None))
-            if r.stderr:
-                self.q.put(("log", f"[undo stderr] {r.stderr[:500]}\n", "WARN"))
-            self.q.put(("log", f"[一键恢复] 完成，返回码={r.returncode}\n", "OK" if r.returncode == 0 else "ERR"))
+                self.q.put(("log", f"[一键恢复] 执行异常: {e}\n", "ERR"))
+                self.q.put(("undo_done", -1, None))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _sync_self_shield_state(self):
+        try:
+            hwnd = ctypes.windll.user32.GetAncestor(self.root.winfo_id(), 2) or self.root.winfo_id()
+            a = wintypes.DWORD()
+            got = ctypes.windll.user32.GetWindowDisplayAffinity(wintypes.HWND(hwnd), ctypes.byref(a))
+            self.self_shield = bool(got and a.value == 0x11)
+            self.btn_self_shield.configure(
+                text=f"本窗防截屏: {'开' if self.self_shield else '关'}",
+                bg=C_GREEN_BG if self.self_shield else "#131E33",
+                fg=C_GREEN if self.self_shield else "#AFC1DE",
+            )
+        except Exception:
+            pass
 
     def do_elevate(self):
         if rt.is_admin():
@@ -646,7 +713,7 @@ class AntiCapGUI:
             parent=self.root,
         ):
             return
-        if rt.relaunch_elevated():
+        if rt.relaunch_elevated(["--replace-gui"]):
             self.root.destroy()
         else:
             messagebox.showwarning("提权未完成", "UAC 授权被取消或提权失败。", parent=self.root)
@@ -1101,14 +1168,13 @@ class AntiCapGUI:
 
     def _write_hook_ini(self):
         hide = ",".join(p.strip() for p in self.hook_hide_pids.get().replace("，", ",").split(",") if p.strip().isdigit())
-        logdir = self.hook_logdir.get().strip()
-        dll = rt.ensure_hook_dll_deployed()
-        if not dll or not os.path.exists(dll):
-            raise FileNotFoundError("内嵌 evasion_hook.dll 不存在")
-        ini = os.path.join(os.path.dirname(os.path.abspath(dll)), "evasion_hook.ini")
-        with open(ini, "w", encoding="utf-8") as f:
-            f.write(f"[cfg]\npids={hide}\nlogdir={logdir}\n")
-        return dll, ini, hide, logdir
+        logdir = self.hook_logdir.get().strip().replace("/", "\\")
+        import evasion
+        ini, hook_dll, ok, pids_clean, ld_clean = evasion.write_hook_config(
+            hide, logdir, replace=True)
+        if not hook_dll or not ok:
+            raise IOError(f"内嵌 evasion_hook.dll 部署或配置写入失败: {ini or rt.DATA_DIR}")
+        return hook_dll, ini, pids_clean, ld_clean
 
     def update_hook_ini_only(self):
         try:
@@ -1129,7 +1195,7 @@ class AntiCapGUI:
             self.log_line("[Hook]", f"释放/写入配置失败: {e}", "ERR")
             return
         self.tasks.start("hook_inject", "Hook DLL 注入", "evasion.py",
-                         ["hide", v, "--pids", hide, "--logdir", logdir], kind="once", unique=True)
+                         ["hide", v, "--pids", hide, "--logdir", logdir, "--replace"], kind="once", unique=True)
 
     def browse_dll(self):
         p = filedialog.askopenfilename(title="选择 DLL 文件", filetypes=[("DLL 文件", "*.dll"), ("所有文件", "*.*")])
@@ -1197,11 +1263,12 @@ class AntiCapGUI:
         r2b = self._row(cs.body, pady=(0, S(8)))
         make_label(r2b, "重设周期(ms)", size=9, color=C_MUTED, bg=C_CARD).pack(side="left", padx=(0, S(6)))
         make_entry(r2b, var=self.shield_interval, width=8).pack(side="left", ipady=S(3))
-        sb = self._row(cs.body, pady=(S(2), 0))
+        sb = self._row(cs.body, pady=(S(2), S(6)))
         make_btn(sb, "启动全窗护盾守护", self.start_shield_all, kind="primary", size=9).pack(side="left", padx=(0, S(8)))
         make_btn(sb, "停止护盾守护", lambda: self.stop_script_group("shield.py", "全窗护盾"), kind="danger", size=9).pack(side="left", padx=(0, S(8)))
-        make_label(cs.body, "停止守护后取消护盾请点顶部「一键全部恢复」（含解除 DWM 隐藏）。",
-                   size=8.5, color=C_DIM, bg=C_CARD).pack(anchor="w", pady=(S(8), 0))
+        make_btn(sb, "立即施加一次", self.shield_once, kind="normal", size=9).pack(side="left")
+        make_label(cs.body, "「立即施加一次」只设置一遍后退出；停止守护后取消护盾请点顶部「一键全部恢复」（含解除 DWM 隐藏与标题还原）。",
+                   size=8.5, color=C_DIM, bg=C_CARD).pack(anchor="w", pady=(S(2), 0))
 
         # 4. 全局热键 + 切屏日志
         ch = Card(wrap, "全局热键与切屏日志", "hotkey.py / switch_guard.py")
@@ -1253,7 +1320,7 @@ class AntiCapGUI:
             args = ["watch"]
         self.tasks.start("clipguard", "剪贴板防护", "clipguard.py", args, kind="daemon", unique=True)
 
-    def start_shield_all(self):
+    def _shield_base_args(self):
         args = ["--interval", self.shield_interval.get().strip() or "500"]
         name = self.shield_name.get().strip()
         if name:
@@ -1268,7 +1335,13 @@ class AntiCapGUI:
             args.append("--cloak")
         if self.shield_include_self.get():
             args.append("--include-self")
-        self.tasks.start("shield_all", "全窗护盾", "shield.py", args, kind="daemon", unique=True)
+        return args
+
+    def start_shield_all(self):
+        self.tasks.start("shield_all", "全窗护盾", "shield.py", self._shield_base_args(), kind="daemon", unique=True)
+
+    def shield_once(self):
+        self.tasks.start("shield_once", "全窗护盾(一次)", "shield.py", self._shield_base_args() + ["--once"], kind="once", unique=True)
 
     def sg_decoy(self):
         if messagebox.askokcancel(
@@ -1365,10 +1438,19 @@ class AntiCapGUI:
         if not exe or not os.path.exists(exe):
             self.log_line("[虚拟桌面]", "请先选择存在的程序路径", "WARN")
             return
-        args = [exe] + (self.vs_launch_args.get().split() if self.vs_launch_args.get().strip() else [])
-        # launch 子命令会立刻返回；为保证虚拟桌面不被销毁，若宿主未运行先提示/后台持有
-        self.tasks.start("vs_launch_once", "桌面内启动程序", "virtual_screen.py", ["launch"] + args, kind="once", unique=True)
-        self.log_line("[虚拟桌面]", "提示：桌面对象在最后一个句柄关闭时销毁。若程序一闪而逝，请先点「后台持有虚拟桌面」。", "WARN")
+        # 用 CommandLineToArgvW 解析参数串，带空格的路径/参数不会被简单空格切分切坏
+        extra_args = rt.split_cmdline(self.vs_launch_args.get())
+        args = [exe] + extra_args
+
+        def do_launch():
+            self.tasks.start("vs_launch_once", "桌面内启动程序", "virtual_screen.py", ["launch"] + args, kind="once", unique=True)
+
+        # 若虚拟桌面宿主未在运行，先在后台持有桌面句柄，避免程序被放到意外桌面
+        if not self.tasks.is_running("vscreen_host"):
+            self.tasks.start("vscreen_host", "虚拟桌面宿主", "vscreen_host.py", [], kind="daemon", unique=True)
+            self.root.after(1200, do_launch)
+        else:
+            do_launch()
 
     def _before_path(self):
         return rt.state_path("_before.json")
@@ -1468,11 +1550,11 @@ class AntiCapGUI:
         ]:
             make_btn(rb3, label, (lambda k=key, d=desc: self.eva_confirm(k, d, strong=(k != "etw-off"))), kind=("normal" if key == "etw-off" else "danger"), size=9, padx=8, pady=5).pack(side="left", padx=(0, S(6)))
 
-        c4 = Card(wrap, "一键回归自检 (10 项)", "test_all.py", accent=C_GREEN)
+        c4 = Card(wrap, "一键回归自检 (10 项)", "test_all.py · 自包含隔离自检，不打扰现有防护", accent=C_GREEN)
         c4.frame.grid(row=1, column=1, sticky="nsew", padx=(S(6), 0), pady=(0, S(12)))
         tk.Label(
             c4.body,
-            text="自动测试（T1~T10）：环境自检、无护盾抓图基线、施加护盾、PrintWindow 全黑、差分判定、常驻线程维持、撤销恢复、状态面板、API 打桩/去重/还原（无害测试进程）、诱饵窗口。\n无论成败最后都会自动清理现场。请确保已打开 Edge 或 Chrome 浏览器窗口。",
+            text="自动测试（T1~T10）：环境自检、自建红窗抓图基线、护盾全黑、屏幕差分、主动清零验证常驻自维持、窗口级撤销恢复、状态面板、API 打桩防污染/跨 PID 独立还原、诱饵窗口非黑画面与关窗干净退出。\n使用独立测试窗口与测试进程，无需打开浏览器，不会撤销或停止你当前已有的护盾与守护。",
             fg=C_MUTED, bg=C_CARD, font=fnt(9), justify="left", anchor="w", wraplength=S(370), bd=0,
         ).pack(anchor="w", fill="x", pady=(0, S(10)))
         tb = self._row(c4.body, pady=(0, 0))
@@ -1528,8 +1610,18 @@ class AntiCapGUI:
                         self.refresh_tasks_table()
                     elif kind == "task_exit":
                         tkey, pid, rc, title = data
-                        self.log_line("[任务结束]", f"{title} (PID={pid}) 已退出，返回码={rc}", "OK" if rc == 0 else "WARN")
+                        cur = self.tasks.get(tkey)
+                        # 仅当退出的是当前该 key 对应的同一个进程时才更新，避免旧任务迟到事件干扰新任务
+                        if cur is not None and cur["proc"].pid == pid:
+                            self.tasks.pop_if_match(tkey, pid)
+                            self.log_line("[任务结束]", f"{title} (PID={pid}) 已退出，返回码={rc}", "OK" if rc == 0 else "WARN")
+                        elif cur is None:
+                            self.log_line("[任务结束]", f"{title} (PID={pid}) 已退出，返回码={rc}", "OK" if rc == 0 else "WARN")
                         self.refresh_tasks_table()
+                    elif kind == "undo_done":
+                        self._sync_self_shield_state()
+                        self.refresh_tasks_table()
+                        self.status_busy = False
                     elif kind == "status":
                         self.last_status = data
                         self._apply_status(data)
@@ -1548,8 +1640,17 @@ class AntiCapGUI:
                     elif kind == "tia_done":
                         self.tia_busy = False
                 except Exception as e:
-                    # 单个事件处理异常不中断队列泵
-                    pass
+                    # 单个事件处理异常不中断队列泵，但写入 stderr 便于诊断（自检模式下落 stderr.log）
+                    try:
+                        import traceback
+                        print(f"[GUI queue error] kind={kind}: {e}", file=sys.stderr)
+                        traceback.print_exc(file=sys.stderr)
+                    except Exception:
+                        pass
+                    now_e = time.time()
+                    if now_e - getattr(self, "_last_qerr_log", 0) > 5:
+                        self._last_qerr_log = now_e
+                        self._append_log("", f"[界面提示] 处理一条后台事件时出现异常（已忽略不影响主循环）: {e}\n", "WARN")
         finally:
             self.root.after(80, self._drain_queue)
 
@@ -1733,11 +1834,10 @@ class AntiCapGUI:
         self.root.after(2500, self._kick_status_poll)
 
     def _on_close(self):
-        # 直接关闭控制台窗口；worker 子进程与已注入的常驻线程独立运行不受影响（由「一键全部恢复」或下次面板任务中心统一管理）
         if messagebox.askokcancel(
             "关闭控制台",
-            "关闭本控制台不会取消已经施加到目标进程上的常驻护盾。\n"
-            "如需恢复原样，可重新打开控制台点击右上角「一键全部恢复」，或在任务管理器结束 AntiCap 进程。\n\n确定关闭控制台吗？",
+            "关闭本窗口只会关闭控制台面板：已在运行的后台守护、目标进程里的常驻护盾线程和已打桩的 API 都会继续生效，不会因此恢复原样。\n"
+            "如需彻底恢复原样，请重新打开本控制台并点击右上角「一键全部恢复」。\n\n确定关闭控制台面板吗？",
             parent=self.root,
         ):
             self.root.destroy()
@@ -1770,11 +1870,36 @@ def _run_gui_selftest(app, out_dir):
         print('[selftest] step3 enter', flush=True)
         snap_file = app._before_path()
         state["snap_created"] = os.path.exists(snap_file) and os.path.getsize(snap_file) > 100
-        state["self_shield_hwnd_toggle"] = True
         app.toggle_self_shield()
         state["self_shield_on"] = app.self_shield is True
         app.toggle_self_shield()
         state["self_shield_off"] = app.self_shield is False
+
+        # 1) ToggleSwitch command 回调测试（修复 command 从未被调用）
+        from types import SimpleNamespace
+        tv = tk.BooleanVar(value=False)
+        calls = []
+        tw = ToggleSwitch(app.root, tv, command=lambda v: calls.append(v))
+        tw._toggle()
+        state["toggle_switch_cb"] = (tv.get() is True and calls == [True])
+        tw.destroy()
+
+        # 2) 滚轮路由测试：子控件上滚页面，log_text 上不滚背景页
+        dash_sf = app.page_frames["dashboard"]
+        app.root.update_idletasks()
+        dash_sf.canvas.yview_moveto(0.0)
+        app.root.update_idletasks()
+        r1 = app._on_global_wheel(SimpleNamespace(widget=dash_sf.body, delta=-120))
+        y1 = dash_sf.canvas.yview()[0]
+        y2_before = y1
+        r2 = app._on_global_wheel(SimpleNamespace(widget=app.log_text, delta=120))
+        y2_after = dash_sf.canvas.yview()[0]
+        state["wheel_scrolls_child"] = (r1 == "break" and y1 > 0.0)
+        state["wheel_not_steal_log"] = (r2 is None and y2_after == y2_before)
+        dash_sf.canvas.yview_moveto(0.0)
+
+        # 3) Windows 命令行参数解析
+        state["split_cmdline_ok"] = rt.split_cmdline('--foo "D:\\a b\\c.txt" --bar') == ["--foo", "D:\\a b\\c.txt", "--bar"]
         with open(os.path.join(out_dir, "result.json"), "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
         app.root.destroy()
@@ -1792,5 +1917,34 @@ def main():
         err_f = open(os.path.join(st_dir, "stderr.log"), "w", encoding="utf-8", buffering=1)
         sys.stderr = err_f
         sys.stdout = err_f
+        try:
+            import faulthandler
+            faulthandler.dump_traceback_later(18, repeat=True, file=err_f)
+        except Exception:
+            pass
+        # 硬兜底：自检若因任何原因卡死，25 秒时写出当前状态并退出，绝不无限挂起
+        def _hard_timeout():
+            try:
+                p = os.path.join(st_dir, "hard_timeout.txt")
+                with open(p, "w", encoding="utf-8") as hf:
+                    hf.write("hard_timeout reached\n")
+            except Exception:
+                pass
+            os._exit(3)
         app.root.after(300, lambda: _run_gui_selftest(app, st_dir))
+        # 用守护线程做硬超时，不依赖主线程消息泵
+        def _wd():
+            time.sleep(26)
+            try:
+                if not os.path.exists(os.path.join(st_dir, "result.json")):
+                    _hard_timeout()
+            except Exception:
+                pass
+        threading.Thread(target=_wd, daemon=True).start()
     app.root.mainloop()
+    if st_dir:
+        try:
+            import faulthandler
+            faulthandler.cancel_dump_traceback_later()
+        except Exception:
+            pass

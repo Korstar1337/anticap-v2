@@ -2,28 +2,22 @@
 # -*- coding: utf-8 -*-
 """
 clipguard.py —— 剪贴板防护（防止对方监控剪贴板内容）
-对方 AI 软件常见手法：SetClipboardViewer / AddClipboardFormatListener / 定时
-GetClipboardData(CF_UNICODETEXT) 记录你复制的所有文本（包括密码、token）。
-
-本工具：
-  watch    监听剪贴板变化并记录/打印（看谁在抓）
-  scrub    周期性清空剪贴板（防止被读）
-  lock     把剪贴板内容替换成诱饵（保留长度但内容无意义）
-用法：
-  python clipguard.py watch
-  python clipguard.py scrub --interval 2000
-  python clipguard.py lock --text "[clipboard blocked]"
+  watch    监听剪贴板变化并打印
+  scrub    周期性清空剪贴板
+  lock     把剪贴板内容锁定为诱饵（仅内容不一致时写入，避免无脑清空触发监听风暴）
 """
 import argparse
 import ctypes
 from ctypes import wintypes
-import sys
 import time
 
 u = ctypes.WinDLL("user32", use_last_error=True)
 k = ctypes.WinDLL("kernel32", use_last_error=True)
 u.OpenClipboard.argtypes = [wintypes.HWND]
 u.OpenClipboard.restype = wintypes.BOOL
+u.CloseClipboard.argtypes = []
+u.CloseClipboard.restype = wintypes.BOOL
+u.EmptyClipboard.argtypes = []
 u.EmptyClipboard.restype = wintypes.BOOL
 u.GetClipboardData.argtypes = [wintypes.UINT]
 u.GetClipboardData.restype = wintypes.HANDLE
@@ -35,11 +29,21 @@ k.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
 k.GlobalUnlock.restype = wintypes.BOOL
 k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 k.GlobalAlloc.restype = wintypes.HGLOBAL
+k.GlobalFree.argtypes = [wintypes.HGLOBAL]
+k.GlobalFree.restype = wintypes.HGLOBAL
 CF_UNICODETEXT = 13
 
 
+def _open_clipboard(retries=4):
+    for i in range(retries):
+        if u.OpenClipboard(None):
+            return True
+        time.sleep(0.04)
+    return False
+
+
 def get_text():
-    if not u.OpenClipboard(None):
+    if not _open_clipboard(retries=2):
         return None
     try:
         h = u.GetClipboardData(CF_UNICODETEXT)
@@ -49,7 +53,15 @@ def get_text():
         if not p:
             return None
         try:
-            return ctypes.wstring_at(p)
+            # 有界读取最多 65536 宽字符，防止异常剪贴板句柄无 NUL 结尾导致越界读
+            chars = []
+            addr = int(p)
+            for i in range(65536):
+                ch = ctypes.c_wchar.from_address(addr + i * 2).value
+                if not ch or ch == "\x00":
+                    break
+                chars.append(ch)
+            return "".join(chars)
         finally:
             k.GlobalUnlock(h)
     finally:
@@ -62,13 +74,21 @@ def set_text(text):
     if not h:
         return False
     p = k.GlobalLock(h)
+    if not p:
+        k.GlobalFree(h)
+        return False
     ctypes.memmove(p, data, len(data))
     k.GlobalUnlock(h)
-    if not u.OpenClipboard(None):
+    if not _open_clipboard(retries=4):
+        # 打开剪贴板失败时必须释放分配的 HGLOBAL，否则每轮泄漏一块全局内存
+        k.GlobalFree(h)
         return False
     try:
         u.EmptyClipboard()
-        u.SetClipboardData(CF_UNICODETEXT, h)
+        if not u.SetClipboardData(CF_UNICODETEXT, h):
+            # SetClipboardData 失败时所有权仍归调用方，必须释放
+            k.GlobalFree(h)
+            return False
         return True
     finally:
         u.CloseClipboard()
@@ -81,26 +101,32 @@ def cmd_watch():
         t = get_text()
         if t != last:
             last = t
-            print(f"[clipguard] 剪贴板: {t[:120]!r}", flush=True)
+            print(f"[clipguard] 剪贴板: {(t or '')[:120]!r}", flush=True)
         time.sleep(0.5)
+    return 0
 
 
 def cmd_scrub(interval):
+    interval = max(50, int(interval))
     print(f"[clipguard] 每 {interval}ms 清空剪贴板")
     while True:
-        if u.OpenClipboard(None):
+        if _open_clipboard(retries=2):
             try:
                 u.EmptyClipboard()
             finally:
                 u.CloseClipboard()
         time.sleep(interval / 1000.0)
+    return 0
 
 
 def cmd_lock(text):
-    print(f"[clipguard] 锁定剪贴板为: {text!r}")
+    print(f"[clipguard] 锁定剪贴板为: {text!r}（仅在不一致时写入）")
     while True:
-        set_text(text)
-        time.sleep(0.8)
+        cur = get_text()
+        if cur != text:
+            set_text(text)
+        time.sleep(0.5)
+    return 0
 
 
 def main():
@@ -111,15 +137,16 @@ def main():
     p2 = sub.add_parser("lock"); p2.add_argument("--text", default="[clipboard blocked]")
     a = ap.parse_args()
     if a.cmd == "watch":
-        cmd_watch()
+        return cmd_watch()
     elif a.cmd == "scrub":
-        cmd_scrub(a.interval)
+        return cmd_scrub(a.interval)
     elif a.cmd == "lock":
-        cmd_lock(a.text)
+        return cmd_lock(a.text)
     else:
         ap.print_help()
-    return 0
+        return 0
 
 
 if __name__ == "__main__":
+    import sys
     sys.exit(main())

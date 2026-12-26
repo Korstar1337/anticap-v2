@@ -35,11 +35,13 @@ def elevate():
     try:
         if rt.IS_FROZEN:
             exe = sys.executable
-            tail = sys.argv[1:]
-            # 去掉 --elevate 自身的重复提权，保留 --worker 等上下文参数
-            tail = [a for a in tail if a != "--elevate"]
-            params = subprocess.list2cmdline(tail) if tail else ""
-            r = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params or None, None, 1)
+            # run_worker 会把 sys.argv 设为 [script_arg, ...args]，这里必须补回 --worker <script> 前缀
+            base = os.path.basename(str(sys.argv[0]))
+            script_name = base if base.lower().endswith(".py") else "preflight.py"
+            rest = [a for a in sys.argv[1:] if a != "--elevate"]
+            tail = ["--worker", script_name] + rest
+            params = subprocess.list2cmdline(tail)
+            r = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
         else:
             script = os.path.abspath(sys.argv[0])
             params = subprocess.list2cmdline([script] + sys.argv[1:])

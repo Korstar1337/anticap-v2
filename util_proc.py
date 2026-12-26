@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""util_proc.py —— 进程识别公共模块（防止误杀 DSH / GUI 主进程 / 其他进程）"""
+"""util_proc.py —— 进程识别公共模块（防止误杀 GUI 主进程 / 祖先进程 / 一次性工具）"""
 import os
 import sys
 
@@ -16,12 +16,37 @@ HELPER_SCRIPTS = (
     "patch_api.py", "preflight.py", "drvscan.py", "status.py", "inject_shield.py",
 )
 
+# 长驻守护型脚本：普通「停止守护」默认只停这些，不误杀正在跑的 check/status/preflight/patch_api 等短任务
+DAEMON_SCRIPTS = frozenset({
+    "protect_mine.py", "vscreen_host.py", "shield.py", "fog.py",
+    "watch.py", "tia_only.py", "hotkey.py", "clipguard.py",
+})
+
 
 def _norm(p):
     try:
         return os.path.normcase(os.path.abspath(p))
     except Exception:
         return os.path.normcase(p or "")
+
+
+def ancestor_pids(pid=None):
+    """返回指定进程（默认当前进程）的全部祖先进程 PID 列表"""
+    import psutil
+    if pid is None:
+        pid = os.getpid()
+    out = []
+    try:
+        cur = psutil.Process(pid)
+        for _ in range(32):
+            ppid = cur.ppid()
+            if not ppid or ppid == pid or ppid in out:
+                break
+            out.append(ppid)
+            cur = psutil.Process(ppid)
+    except Exception:
+        pass
+    return out
 
 
 def is_python_proc(proc):
@@ -56,14 +81,12 @@ def helper_script_of(proc):
         return None
 
     if rt.IS_FROZEN and _norm(proc.info.get("exe")) == _norm(sys.executable):
-        # 显式 --worker <script.py> 标记优先
         for i in range(1, len(args) - 1):
             if args[i] == "--worker":
                 base = os.path.basename(args[i + 1]).lower()
                 if base in HELPER_SCRIPTS or base.endswith(".py"):
                     return base
                 return None
-        # 兼容不带 --worker 的直传脚本路径（如 virtual_screen / test_all 旧式调用）
         if args[1].startswith("-"):
             return None
         base = os.path.basename(args[1]).lower()
@@ -71,8 +94,6 @@ def helper_script_of(proc):
             return base
         return None
 
-    if not is_python_proc(proc):
-        return None
     for a in args[1:]:
         if not a or a.startswith("-"):
             continue
@@ -83,36 +104,31 @@ def helper_script_of(proc):
 
 
 def _inner_worker_entries():
-    """一次枚举找出内层 Python worker（剔除 PyInstaller onefile 的引导父进程）。
-
-    性能要点：先用不含 cmdline/exe 的轻量快照字段（pid/name，内核快照直取，
-    不触发跨进程 ReadProcessMemory 换页）按进程名筛候选，只对候选读 cmdline，
-    避免对几百个进程读内存把 GIL 卡住数秒导致 GUI 卡死。
-    """
+    """一次枚举找出内层 Python worker（剔除 PyInstaller onefile 的引导父进程）。"""
     import psutil
     our_name = (os.path.basename(sys.executable).lower() if rt.IS_FROZEN else "")
     allowed_names = {"python.exe", "pythonw.exe"}
     if our_name:
         allowed_names.add(our_name)
 
-    cands = []  # [(pid, ppid, tuple_cmdline, script)]
+    cands = []
     for p in psutil.process_iter(["pid", "name"]):
         try:
             nm = (p.info.get("name") or "").lower()
             if nm not in allowed_names:
                 continue
-            p.info["ppid"] = p.ppid()
-            p.info["exe"] = p.exe()
-            p.info["cmdline"] = p.cmdline()
-            sc = helper_script_of(p)
+            # 新建未缓存的 Process 实例，避免 process_iter 复用对象上缓存的 exe() 在 PID 复用时过期
+            q = psutil.Process(p.info["pid"])
+            class _V:  # 轻量结构适配 helper_script_of 读取 .info 的接口
+                pass
+            v = _V()
+            v.info = {"pid": q.pid, "name": nm, "ppid": q.ppid(), "exe": q.exe(), "cmdline": q.cmdline()}
+            sc = helper_script_of(v)
             if sc:
-                cands.append((p.info["pid"], p.info.get("ppid") or -1,
-                              tuple(p.info["cmdline"] or ()), sc))
+                cands.append((v.info["pid"], v.info.get("ppid") or -1,
+                              tuple(v.info["cmdline"] or ()), sc))
         except Exception:
             continue
-    # 若某候选进程的 pid 是另一个命令行完全相同的候选进程的父进程，
-    # 则说明它是 PyInstaller onefile 的引导父进程，真正干活的是它的子进程。
-    by_pid = {c[0]: c for c in cands}
     inner = []
     for pid, ppid, cmd_t, s in cands:
         is_boot_parent = False
@@ -136,23 +152,42 @@ def list_helpers(include_self=False):
     return out
 
 
-def kill_helpers(allow=(), exclude_pids=()):
-    """只杀我们自己的 helper 进程，绝不碰 GUI 主进程、DSH、powershell 或父进程"""
+def _matching_helpers(allow=(), exclude_pids=(), daemons_only=False, scripts=None):
+    my_pid = os.getpid()
+    keep = {str(s).lower() for s in allow}
+    script_filter = {str(s).lower() for s in scripts} if scripts is not None else None
+    # 豁免自身与全部祖先链（冻结模式下跨 bootstrap 多一层也不会误杀父任务/测试）
+    skip_pids = set(exclude_pids or ()) | {my_pid} | set(ancestor_pids(my_pid))
+    matched = []
+    for pid, s in _inner_worker_entries():
+        sl = s.lower()
+        if pid in skip_pids or sl in keep:
+            continue
+        if daemons_only and sl not in DAEMON_SCRIPTS:
+            continue
+        if script_filter is not None and sl not in script_filter:
+            continue
+        # 绝不杀任何无脚本参数的 GUI 主进程（helper_script_of 已过滤，双保险）
+        matched.append((pid, s))
+    return matched
+
+
+def kill_helpers(allow=(), exclude_pids=(), daemons_only=True, scripts=None):
+    """只结束匹配的 worker（始终豁免自身与全部祖先链），返回 [(pid, script)]"""
     import psutil
     killed = []
-    my_pid = os.getpid()
-    try:
-        parent = psutil.Process(my_pid).ppid()
-    except Exception:
-        parent = -1
-    keep = set(allow)
-    skip_pids = set(exclude_pids or ()) | {my_pid, parent}
-    for pid, s in _inner_worker_entries():
+    for pid, s in _matching_helpers(allow, exclude_pids, daemons_only, scripts):
         try:
-            if pid in skip_pids or s in keep:
-                continue
             psutil.Process(pid).kill()
             killed.append((pid, s))
         except Exception:
             pass
     return killed
+
+
+def stop_helpers(allow=(), exclude_pids=(), daemons_only=True, scripts=None, timeout=3.0):
+    """用 rt.stop_pids 批量优雅停止匹配 worker 树（回收子进程与引导父进程，不残留 _MEI）"""
+    matched = _matching_helpers(allow, exclude_pids, daemons_only, scripts)
+    if matched:
+        rt.stop_pids([pid for pid, _ in matched], timeout=timeout)
+    return matched

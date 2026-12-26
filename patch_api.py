@@ -3,32 +3,24 @@
 """
 patch_api.py —— 远程 patch 对方进程的采集 API（比护盾更釜底抽薪）
 
-原理：对目标（采集）进程的 API 函数首字节打桩（VirtualProtectEx + WriteProcessMemory），
-      让它调用 BitBlt / PrintWindow / GetWindowTextW 时直接返回 0，
-      从调用点就废掉采集能力，而不是被动等它抓完再变黑。
+安全与可靠性保证：
+  1. 同一 (pid, addr) 第一次成功写入前记录原始字节，后续重复打桩或跨预设重叠打桩
+     绝不把桩字节覆盖进 orig 存档；
+  2. 每成功 patch 一个函数立即在互斥锁内原子保存状态（进程中途被杀也不丢原始字节）；
+  3. --pid 单独还原只移除该 PID 的记录，绝不影响其他 PID 的还原记录；
+  4. 写入后 FlushInstructionCache 并核对实际写入字节数；
+  5. 拒绝 patch 系统关键进程、32 位进程、本套件自身/祖先进程。
 
 用法：
-  python patch_api.py --pid 1234 --list              列出可 patch 的函数与目标进程地址
-  python patch_api.py --pid 1234 --preset capture    打采集类 API（BitBlt/PrintWindow/GetWindowTextW...）
-  python patch_api.py --pid 1234 --preset enum       打窗口/进程枚举
-  python patch_api.py --pid 1234 --preset keys       打键盘状态查询
-  python patch_api.py --pid 1234 --preset all        全打
-  python patch_api.py --pid 1234 --restore           恢复原字节
-  python patch_api.py --pid 1234 --preset capture --dry-run   只看会改哪些地址
-
-桩代码：
-  zero   31 C0 C3                 xor eax,eax; ret      -> 返回 0/FALSE
-  one    B8 01 00 00 00 C3        mov eax,1; ret        -> 返回 1/TRUE
-  void   C3                       ret                   -> 直接返回
-  invalid B8 FF FF FF FF C3       mov eax,-1; ret       -> INVALID_HANDLE_VALUE
-
-安全：只对 x64 进程、跳过系统关键进程；函数地址必须落在目标模块区间内；
-      原始字节存 _patch_state.json，可一键还原。
+  python patch_api.py --pid 1234 --list
+  python patch_api.py --pid 1234 --preset capture
+  python patch_api.py --pid 1234 --preset all
+  python patch_api.py --pid 1234 --restore
+  python patch_api.py --restore              还原全部
 """
 import argparse
 import ctypes
 from ctypes import wintypes
-import json
 import os
 import sys
 
@@ -41,6 +33,7 @@ k = ctypes.WinDLL("kernel32", use_last_error=True)
 k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 k.OpenProcess.restype = wintypes.HANDLE
 k.CloseHandle.argtypes = [wintypes.HANDLE]
+k.CloseHandle.restype = wintypes.BOOL
 k.ReadProcessMemory.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.LPVOID,
                                 ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
 k.ReadProcessMemory.restype = wintypes.BOOL
@@ -50,10 +43,8 @@ k.WriteProcessMemory.restype = wintypes.BOOL
 k.VirtualProtectEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID, ctypes.c_size_t,
                                wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
 k.VirtualProtectEx.restype = wintypes.BOOL
-k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-k.GetModuleHandleW.restype = wintypes.HMODULE
-k.GetProcAddress.argtypes = [wintypes.HMODULE, wintypes.LPCSTR]
-k.GetProcAddress.restype = wintypes.LPVOID
+k.FlushInstructionCache.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, ctypes.c_size_t]
+k.FlushInstructionCache.restype = wintypes.BOOL
 
 PAGE_EXECUTE_READWRITE = 0x40
 STATE_FILE = rt.state_path("_patch_state.json")
@@ -65,12 +56,7 @@ STUBS = {
     "invalid": bytes([0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3]),
 }
 
-# (模块, 函数, 桩)
 PRESETS = {
-    # 注意：这里刻意不包含 GetForegroundWindow。
-    # switch_guard.py 第 16 行已明确警告：user32 的 GetForegroundWindow 等是
-    # API Set 跳转（api-ms-win-* 转发），直接改首字节会破坏指令流导致目标进程崩溃。
-    # 前台窗口的反制请走 switch_guard.py 的独立桌面 / fog.py 标题诱饵方案。
     "capture": [
         ("gdi32.dll", "BitBlt", "zero"),
         ("gdi32.dll", "StretchBlt", "zero"),
@@ -100,9 +86,8 @@ PRESETS["all"] = PRESETS["capture"] + PRESETS["enum"] + PRESETS["keys"] + PRESET
 
 
 def _target_addr(pid, modname, funcname):
-    """目标进程里 modname!funcname 的地址；算不出返回 None（绝不兜底）"""
-    my_base = k.GetModuleHandleW(modname)
-    my_func = k.GetProcAddress(my_base, funcname.encode())
+    """目标进程里 modname!funcname 的地址；算不出或不在目标模块区间内返回 None"""
+    my_base, my_func = inj.local_proc_addr(modname, funcname)
     if not my_base or not my_func:
         return None
     offset = my_func - my_base
@@ -121,7 +106,21 @@ def _load_state():
 
 
 def _save_state(data):
-    rt.save_json_atomic(STATE_FILE, data)
+    return rt.save_json_atomic(STATE_FILE, data)
+
+
+def _record_entry(entry):
+    """原子记录原始字节：若 (pid, addr) 已存在则保留其第一次的 orig，绝不覆盖成桩字节"""
+    with rt.state_lock():
+        state = _load_state()
+        found = False
+        for x in state:
+            if x.get("pid") == entry["pid"] and x.get("addr") == entry["addr"]:
+                found = True
+                break
+        if not found:
+            state.append(entry)
+        _save_state(state)
 
 
 def _proc_name(pid):
@@ -147,10 +146,13 @@ def apply_preset(pid, preset, dry_run=False):
     if preset not in PRESETS:
         print(f"[patch] 未知 preset: {preset}（可用: {', '.join(PRESETS)}）")
         return 1
-    if pid in (0, 4) or pid == os.getpid():
-        print("[patch] 拒绝：目标 PID 非法")
+    if pid in (0, 4) or pid == os.getpid() or inj.is_self_process(pid):
+        print("[patch] 拒绝：目标 PID 是本进程/本套件自身或祖先进程（防止把控制台自己打坏）")
         return 1
     name = _proc_name(pid)
+    if name == "?":
+        print(f"[patch] 目标进程 PID={pid} 不存在")
+        return 1
     if name.lower() in inj.PROTECTED_NAMES:
         print(f"[patch] 拒绝：{name} 是系统关键进程")
         return 1
@@ -158,102 +160,149 @@ def apply_preset(pid, preset, dry_run=False):
         print(f"[patch] 拒绝：{name} 是 32 位进程")
         return 1
 
-    h = k.OpenProcess(0x1F0FFF, False, pid)
+    h = inj._open_process_vm(pid, want_all=True)
     if not h:
         print(f"[patch] OpenProcess 失败 err={ctypes.get_last_error()}")
         return 1
 
     done = 0
-    new_entries = []
+    already_cnt = 0
     try:
         for mod, fn, stub in PRESETS[preset]:
             addr = _target_addr(pid, mod, fn)
             if not addr:
-                print(f"  [--] {mod}!{fn}: 目标进程未加载该模块/函数，跳过")
+                print(f"  [--] {mod}!{fn}: 目标进程未加载该模块/函数或转发地址不在模块内，跳过")
                 continue
             stub_bytes = STUBS[stub]
             orig = ctypes.create_string_buffer(len(stub_bytes))
             read = ctypes.c_size_t(0)
-            if not k.ReadProcessMemory(h, addr, orig, len(stub_bytes), ctypes.byref(read)):
+            if not k.ReadProcessMemory(h, addr, orig, len(stub_bytes), ctypes.byref(read)) or read.value != len(stub_bytes):
                 print(f"  [x] {mod}!{fn}: ReadProcessMemory 失败 err={ctypes.get_last_error()}")
                 continue
             orig_hex = orig.raw.hex()
             if dry_run:
                 print(f"  [dry] {mod}!{fn} @ {hex(addr)} 原字节={orig_hex} -> 桩={stub_bytes.hex()} ({stub})")
                 continue
+
+            # 先确保原始字节已落盘保护：如果此前已打过桩，_record_entry 会保留第一次的原字节
+            _record_entry({"pid": pid, "name": name, "module": mod, "func": fn,
+                           "addr": addr, "orig": orig_hex})
+            if orig_hex == stub_bytes.hex():
+                already_cnt += 1
+                done += 1
+                print(f"  [ok] {mod}!{fn} @ {hex(addr)} 已是桩（保留首次原始字节存档）")
+                continue
+
             old = wintypes.DWORD(0)
             if not k.VirtualProtectEx(h, addr, len(stub_bytes), PAGE_EXECUTE_READWRITE,
                                       ctypes.byref(old)):
                 print(f"  [x] {mod}!{fn}: VirtualProtectEx 失败 err={ctypes.get_last_error()}")
                 continue
             written = ctypes.c_size_t(0)
-            ok = k.WriteProcessMemory(h, addr, stub_bytes, len(stub_bytes), ctypes.byref(written))
-            k.VirtualProtectEx(h, addr, len(stub_bytes), old.value, ctypes.byref(old))
+            ok = k.WriteProcessMemory(h, addr, stub_bytes, len(stub_bytes), ctypes.byref(written)) and written.value == len(stub_bytes)
+            old_back = wintypes.DWORD(0)
+            k.VirtualProtectEx(h, addr, len(stub_bytes), old.value, ctypes.byref(old_back))
+            k.FlushInstructionCache(h, addr, len(stub_bytes))
             if not ok:
                 print(f"  [x] {mod}!{fn}: WriteProcessMemory 失败 err={ctypes.get_last_error()}")
                 continue
-            new_entries.append({"pid": pid, "name": name, "module": mod, "func": fn,
-                                "addr": addr, "orig": orig_hex})
+            # 写完后回读校验确认目标内存确实已改
+            verify_buf = ctypes.create_string_buffer(len(stub_bytes))
+            vr = ctypes.c_size_t(0)
+            k.ReadProcessMemory(h, addr, verify_buf, len(stub_bytes), ctypes.byref(vr))
+            if verify_buf.raw != stub_bytes:
+                print(f"  [x] {mod}!{fn}: 写入后回读校验不一致")
+                continue
             done += 1
-            already = orig_hex == stub_bytes.hex()
-            print(f"  [ok] {mod}!{fn} @ {hex(addr)} "
-                  f"{'已是桩（保持原字节）' if already else '已打桩'} ({stub})")
+            print(f"  [ok] {mod}!{fn} @ {hex(addr)} 已打桩 ({stub})")
     finally:
         k.CloseHandle(h)
-    if new_entries and not dry_run:
-        with rt.state_lock():
-            state = _load_state()
-            for e in new_entries:
-                # 去重：同一 (pid, addr) 只保留第一次写入的原始字节
-                state = [x for x in state if not (x["pid"] == e["pid"] and x["addr"] == e["addr"])]
-                state.append(e)
-            _save_state(state)
+
     print(f"[patch] preset={preset} 完成: {done} 个函数"
+          f"{'（其中已是桩 ' + str(already_cnt) + ' 个）' if already_cnt else ''}"
           f"{'（dry-run 未改动）' if dry_run else ''}")
     return 0 if done or dry_run else 1
 
 
+def _write_remote_bytes(h, addr, data):
+    old = wintypes.DWORD(0)
+    if not k.VirtualProtectEx(h, addr, len(data), PAGE_EXECUTE_READWRITE, ctypes.byref(old)):
+        return False, "VirtualProtectEx 失败"
+    written = ctypes.c_size_t(0)
+    ok = k.WriteProcessMemory(h, addr, data, len(data), ctypes.byref(written)) and written.value == len(data)
+    old_back = wintypes.DWORD(0)
+    k.VirtualProtectEx(h, addr, len(data), old.value, ctypes.byref(old_back))
+    k.FlushInstructionCache(h, addr, len(data))
+    if not ok:
+        return False, f"WriteProcessMemory 失败 err={ctypes.get_last_error()}"
+    back = ctypes.create_string_buffer(len(data))
+    br = ctypes.c_size_t(0)
+    if not k.ReadProcessMemory(h, addr, back, len(data), ctypes.byref(br)) or back.raw != data:
+        return False, "写回后回读校验不一致"
+    return True, ""
+
+
 def restore(pid=None):
+    """还原记录的原字节。
+
+    只清理本次成功恢复（或进程已退出无需再恢复）且属于目标 pid 范围的记录；
+    其它 PID 的记录、以及写回失败的记录全部保留，绝不丢档。
+    """
     state = _load_state()
     if not state:
         print("[patch] 没有可恢复的记录")
         return 0
-    by_pid = {}
-    for e in state:
-        if pid and e["pid"] != pid:
-            continue
-        by_pid.setdefault(e["pid"], []).append(e)
-    if not by_pid:
+
+    scope = [e for e in state if isinstance(e, dict) and (not pid or e.get("pid") == pid)]
+    if not scope:
         print("[patch] 没有匹配的记录")
         return 0
-    left = []
+
+    by_pid = {}
+    for e in scope:
+        by_pid.setdefault(int(e["pid"]), []).append(e)
+
+    resolved_keys = set()  # (pid, addr, orig) 确认可移除的记录
+    ok_cnt = 0
     for p, entries in by_pid.items():
-        h = k.OpenProcess(0x1F0FFF, False, p)
+        if not psutil.pid_exists(p):
+            for e in entries:
+                resolved_keys.add((p, e["addr"], e.get("orig")))
+                print(f"  [--] PID={p} 已退出（进程内存随退出释放，无需写回）")
+            continue
+        h = inj._open_process_vm(p, want_all=True)
         if not h:
-            print(f"  [--] PID={p} 已退出，跳过")
+            print(f"  [x] PID={p} OpenProcess 失败 err={ctypes.get_last_error()}，保留还原记录")
             continue
         try:
             for e in entries:
-                orig = bytes.fromhex(e["orig"])
-                old = wintypes.DWORD(0)
-                if not k.VirtualProtectEx(h, e["addr"], len(orig), PAGE_EXECUTE_READWRITE,
-                                          ctypes.byref(old)):
-                    print(f"  [x] {e['module']}!{e['func']} VirtualProtectEx 失败")
-                    left.append(e)
+                try:
+                    orig = bytes.fromhex(e["orig"])
+                except Exception:
+                    print(f"  [x] {e.get('module')}!{e.get('func')} 原字节记录损坏")
                     continue
-                written = ctypes.c_size_t(0)
-                ok = k.WriteProcessMemory(h, e["addr"], orig, len(orig), ctypes.byref(written))
-                k.VirtualProtectEx(h, e["addr"], len(orig), old.value, ctypes.byref(old))
+                ok, msg = _write_remote_bytes(h, int(e["addr"]), orig)
                 if ok:
-                    print(f"  [ok] {e['module']}!{e['func']} @ {hex(e['addr'])} 已恢复原字节")
+                    ok_cnt += 1
+                    resolved_keys.add((p, int(e["addr"]), e.get("orig")))
+                    print(f"  [ok] PID={p} {e['module']}!{e['func']} @ {hex(int(e['addr']))} 已恢复原字节")
                 else:
-                    print(f"  [x] {e['module']}!{e['func']} 写回失败")
-                    left.append(e)
+                    print(f"  [x] {e['module']}!{e['func']} {msg}，保留记录")
         finally:
             k.CloseHandle(h)
-    _save_state(left)
-    print(f"[patch] 恢复完成，剩余未恢复 {len(left)} 条")
-    return 0
+
+    with rt.state_lock():
+        cur = _load_state()
+        left = []
+        for x in cur:
+            if not isinstance(x, dict):
+                continue
+            key = (int(x.get("pid", 0)), int(x.get("addr", 0)), x.get("orig"))
+            if key not in resolved_keys:
+                left.append(x)
+        _save_state(left)
+    print(f"[patch] 恢复完成，本次成功写回 {ok_cnt} 条，剩余未恢复记录 {len(left)} 条")
+    return 0 if not left or all((not pid or e.get("pid") != pid) for e in left) else 1
 
 
 def main():

@@ -189,17 +189,63 @@ def main():
         rc = run_worker(args[0], args[1:])
         sys.exit(rc)
 
-    # 3) GUI 单实例互斥
+    # 3) GUI 单实例互斥（跨管理员/标准用户共享 DACL；UAC 提权重启时等待旧实例退出释放锁）
     global _GUI_MUTEX
     import ctypes
+    import time
+    import rt
     k = ctypes.WinDLL("kernel32", use_last_error=True)
-    k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
-    k.CreateMutexW.restype = ctypes.c_void_p
-    ctypes.set_last_error(0)
-    _GUI_MUTEX = k.CreateMutexW(None, False, r"Local\AntiCapV2_MainGuiMutex")
-    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-        if _activate_existing_gui():
+    k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    k.WaitForSingleObject.restype = ctypes.c_ulong
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+
+    replace_mode = ("--replace-gui" in args)
+    _GUI_MUTEX, last_err = rt.create_named_mutex(rt.GUI_MUTEX_NAME, initial_owner=True)
+    if not _GUI_MUTEX:
+        if not replace_mode:
+            _activate_existing_gui()
+        return 0
+
+    have_mutex = False
+    if last_err != 183:  # 不是 ERROR_ALREADY_EXISTS，本进程创建成功并持有
+        have_mutex = True
+    elif replace_mode:
+        # UAC 提权重启：旧进程刚关闭窗口还没完全退出，直接等它释放互斥锁（最多 12s）
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            r = k.WaitForSingleObject(_GUI_MUTEX, 300)
+            if r in (0x0, 0x80):
+                have_mutex = True
+                break
+            if r != 0x102:
+                break
+    else:
+        # 普通双击：优先立即激活已有窗口；若已有互斥锁但窗口尚未创建出来（启动中/即将退出），短轮询等待接管
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if _activate_existing_gui():
+                k.CloseHandle(_GUI_MUTEX)
+                _GUI_MUTEX = None
+                return 0
+            r = k.WaitForSingleObject(_GUI_MUTEX, 150)
+            if r in (0x0, 0x80):
+                have_mutex = True
+                break
+            if r != 0x102:
+                break
+        if not have_mutex:
+            _activate_existing_gui()
+            k.CloseHandle(_GUI_MUTEX)
+            _GUI_MUTEX = None
             return 0
+
+    if not have_mutex:
+        # replace 模式等待超时仍未释放：激活旧窗口后退出，避免开出两个控制台
+        if replace_mode:
+            _activate_existing_gui()
+        k.CloseHandle(_GUI_MUTEX)
+        _GUI_MUTEX = None
+        return 0
 
     sys.stdout = sys.stdout or open(os.devnull, "w", encoding="utf-8")
     sys.stderr = sys.stderr or open(os.devnull, "w", encoding="utf-8")

@@ -1,7 +1,28 @@
 # anticap — Windows 反采集 / 反监控工具箱
 
 > 面向「老师发一个 AI 写的抓屏/窗口监控软件」场景，覆盖截图、窗口标题/状态、
-> 窗口切换记录、剪贴板、驱动级抓屏五条链路。全部纯 Python + ctypes，无需编译器。
+> 窗口切换记录、剪贴板、驱动级抓屏五条链路。
+
+## 单文件 EXE 与安装包（整合 GUI 版，推荐直接分发）
+
+已经把全部模块、暗色中文图形控制台与 `evasion_hook.dll` 整合进**单个可执行文件**，对方电脑无需安装 Python、MinGW 或任何依赖库。
+
+- **免安装单文件版**：`dist/AntiCapV2.exe`（双击直接打开控制台；命令行也支持 `AntiCapV2.exe --worker <脚本名.py> [参数...]` 调用内置模块，或直接 `AntiCapV2.exe <脚本.py>`）。
+- **安装程序（发给别人用这个）**：`dist/AntiCapV2_Setup_2.0.exe`
+  - 简体中文向导，支持选安装目录、桌面/开始菜单快捷方式；默认装到 `%LOCALAPPDATA%\Programs\AntiCapV2`，**普通用户权限即可安装，不弹 UAC**；
+  - 支持静默安装 `AntiCapV2_Setup_2.0.exe /S`（可附加 `/D=路径`）；
+  - 「设置/控制面板卸载」或开始菜单卸载会自动先执行完整恢复（停守护与常驻线程、还原打桩字节、还原窗口标题、解除窗口护盾与 DWM 隐藏），再只按本安装目录的精确路径结束残留进程并清理快捷方式、注册表与运行数据，不误杀其它目录的同名程序。
+- **运行权限**：默认清单 `asInvoker`，双击直开；基础护盾可用，跨高权限窗口注入、关审计/停 Sysmon 等需管理员的功能在界面左侧点「UAC 提权重启」（带交接锁，不会出现提权后窗口消失）。右上角「一键全部恢复 (Undo)」随时还原现场；内置 10 项自检使用独立测试窗口与进程，不占用你的浏览器也不破坏现有防护。
+- **重新打包**（在仓库根目录，使用装有 PyInstaller、pywin32、psutil 的 Python 3.13；MinGW `gcc` 可选，有则自动重编 `evasion_hook.dll`）：
+  ```bat
+  C:\Users\lei\AppData\Local\Programs\Python\Python313\python.exe build_exe.py
+  C:\Users\lei\AppData\Local\Programs\Python\Python313\python.exe build_installer.py
+  ```
+  运行 `build_installer.py` 时若发现 EXE 比源码旧会自动先重编 EXE，再调用便携版 NSIS（`_installer_tools/nsis-3.10/`）编译安装包，任何 NSIS 警告都会直接报错不出包。
+
+---
+
+> 以下为源码运行说明（命令中的 `python xxx.py` 在单文件版里等价于 `AntiCapV2.exe --worker xxx.py`）：
 
 ## 能力一览
 

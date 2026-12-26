@@ -106,7 +106,9 @@ def current_desktop():
 
 
 def input_desktop():
-    h = u.OpenInputDesktop(0, False, GENERIC_ALL)
+    h = u.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS（最小权限，避免 GENERIC_ALL 被拒）
+    if not h:
+        h = u.OpenInputDesktop(0, False, GENERIC_ALL)
     if not h:
         return None, "?"
     name = desktop_name(h)
@@ -114,7 +116,11 @@ def input_desktop():
 
 
 def open_desktop(name):
-    return u.OpenDesktopW(name, 0, False, GENERIC_ALL | DESKTOP_SWITCHDESKTOP)
+    # 桌面全部具体权限位 0x1FF（含 DESKTOP_SWITCHDESKTOP），不带 WRITE_DAC/WRITE_OWNER 更易授权
+    h = u.OpenDesktopW(name, 0, False, 0x1FF)
+    if not h:
+        h = u.OpenDesktopW(name, 0, False, GENERIC_ALL | DESKTOP_SWITCHDESKTOP)
+    return h
 
 
 def create_desktop(name=VIRTUAL_NAME):
@@ -189,7 +195,54 @@ def launch_on(exe, desktop=VIRTUAL_NAME, args=()):
     print(f"[vscreen] 已在桌面 {desktop!r} 启动 {exe} (PID={pi.dwProcessId})")
     k.CloseHandle(pi.hThread)
     k.CloseHandle(pi.hProcess)
+    try:
+        import rt
+        with rt.state_lock():
+            st = rt.load_json(rt.state_path("_vscreen_launched.json"), {})
+            if not isinstance(st, dict):
+                st = {}
+            st[str(int(pi.dwProcessId))] = {"pid": int(pi.dwProcessId), "exe": str(exe), "desktop": desktop}
+            rt.save_json_atomic(rt.state_path("_vscreen_launched.json"), st)
+    except Exception:
+        pass
     return pi.dwProcessId
+
+
+def cleanup_tracked_virtual_apps(terminate=True):
+    """切回 Default，并清理本套件记录、拉起到独立桌面的程序（防宿主被杀后程序困在不可见桌面）"""
+    import psutil
+    switch_to("Default")
+    st = []
+    try:
+        import rt
+        raw = rt.load_json(rt.state_path("_vscreen_launched.json"), {})
+        if isinstance(raw, dict):
+            st = list(raw.values())
+        rt.save_json_atomic(rt.state_path("_vscreen_launched.json"), {})
+    except Exception:
+        pass
+
+    import inject_shield
+    live = []
+    for ent in st:
+        try:
+            pid = int(ent.get("pid") or 0)
+            if not pid or pid == os.getpid() or inject_shield.is_self_process(pid):
+                continue
+            if psutil.pid_exists(pid):
+                live.append(pid)
+                if terminate:
+                    p = psutil.Process(pid)
+                    for c in reversed(p.children(recursive=True)):
+                        try:
+                            c.kill()
+                        except Exception:
+                            pass
+                    p.kill()
+                    print(f"[vscreen] 已清理独立桌面内由本套件启动的进程 PID={pid} ({ent.get('exe')})")
+        except Exception:
+            pass
+    return len(live)
 
 
 def spawn_decoy(desktop="Default"):
@@ -252,9 +305,13 @@ def main():
         secs = max(3, int(args.seconds))
         if switch_to(name):
             print(f"[vscreen] 已切到独立桌面 {name}，{secs} 秒后自动切回 Default（也可点「切回默认桌面」提前返回）", flush=True)
-            time.sleep(secs)
-            switch_to("Default")
-            print("[vscreen] 已自动切回 Default 桌面", flush=True)
+            try:
+                time.sleep(secs)
+            finally:
+                switch_to("Default")
+                print("[vscreen] 已自动切回 Default 桌面", flush=True)
+        else:
+            return 1
     elif args.cmd == "launch":
         launch_on(args.exe, name, args.args)
     elif args.cmd == "setup":

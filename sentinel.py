@@ -2,22 +2,20 @@
 # -*- coding: utf-8 -*-
 """
 sentinel.py —— 可疑采集进程嗅探 + 断根（通用）
-功能：
-  1) 快照 diff：找出安装老师软件后新出现的进程
-  2) 句柄/模块嗅探：找出周期性写 png/jpg/log、加载 gdi32/user32 的进程
-  3) 断根：结束进程树 + 清 Run 键/服务/计划任务
-  4) 日志封锁：清空目标日志并拒绝 Everyone 写入
-用法：
-  python sentinel.py snapshot before.json
-  python sentinel.py snapshot after.json
-  python sentinel.py diff before.json after.json
-  python sentinel.py sniff                      # 列出可疑进程
-  python sentinel.py kill <进程名>               # 结束进程树+清持久化
-  python sentinel.py lock <日志文件路径>         # 清空并锁死日志
+  snapshot <path>   进程快照
+  diff <a> <b>      对比新增进程（按 PID+进程名判定新实例）
+  sniff [--seconds] 可疑采集行为嗅探
+  kill <进程名>      结束进程树 + 清 Run 键/服务/计划任务（豁免自身与祖先/本套件）
+  lock <日志文件>    清空并锁定写入 ACL
+  unlock <日志文件>  恢复继承 ACL（解除 lock）
 """
 import argparse
+import csv
+import io
 import json
 import os
+import re
+import subprocess
 import sys
 import time
 
@@ -49,27 +47,38 @@ def snapshot(path):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(rows, f, ensure_ascii=False, indent=1)
     print(f"[snap] {len(rows)} 个进程 -> {path}")
+    return 0
 
 
 def diff(a, b):
-    da = json.load(open(a, encoding="utf-8"))
-    db = json.load(open(b, encoding="utf-8"))
-    ka = {(r["name"], r["exe"]) for r in da}
-    print("[diff] 新出现的进程：")
+    try:
+        with open(a, encoding="utf-8") as f:
+            da = json.load(f)
+        with open(b, encoding="utf-8") as f:
+            db = json.load(f)
+    except Exception as e:
+        print(f"[diff] 读取快照失败: {e}")
+        return 1
+    ka = {(r.get("pid"), (r.get("name") or "").lower()) for r in da}
+    print("[diff] 新出现的进程实例：")
+    n = 0
     for r in db:
-        if (r["name"], r["exe"]) not in ka:
-            print(f"  PID={r['pid']:<6} {r['name']:<28} {r['exe']}")
-            if r["cmdline"]:
+        key = (r.get("pid"), (r.get("name") or "").lower())
+        if key not in ka:
+            n += 1
+            print(f"  PID={r.get('pid'):<6} {str(r.get('name')):<28} {r.get('exe')}")
+            if r.get("cmdline"):
                 print(f"        cmdline: {r['cmdline']}")
+    print(f"[diff] 共 {n} 个新增进程实例")
+    return 0
 
 
 def loaded_capture_modules(pid):
-    """用 EnumProcessModules 快速取模块名（比 memory_maps 快几十倍）"""
     hits = []
     try:
         import win32process
         import win32api
-        h = win32api.OpenProcess(0x0400 | 0x0010, False, pid)  # QUERY_INFORMATION | VM_READ
+        h = win32api.OpenProcess(0x0400 | 0x0010, False, pid)
         if not h:
             return hits
         try:
@@ -90,11 +99,9 @@ def loaded_capture_modules(pid):
 
 
 def _read_handle_count():
-    """一次 NtQuerySystemInformation 拿到所有进程句柄数，避免逐个 open_files
-
-    结构偏移只在 x64 上成立；32 位 Python 走 psutil 兜底，避免读错内存。
-    """
+    """一次 NtQuerySystemInformation 拿到所有进程句柄数，缓冲不够时自动扩容重试"""
     import ctypes
+    from ctypes import wintypes
     import platform
     if platform.architecture()[0] != "64bit":
         out = {}
@@ -105,30 +112,44 @@ def _read_handle_count():
                 pass
         return out
     ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtQuerySystemInformation.argtypes = [wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG,
+                                               ctypes.POINTER(wintypes.ULONG)]
     ntdll.NtQuerySystemInformation.restype = ctypes.c_uint32
     SystemProcessInformation = 5
-    size = 0x100000
-    buf = ctypes.create_string_buffer(size)
-    ret = ntdll.NtQuerySystemInformation(SystemProcessInformation, buf, size, None)
-    if ret != 0:
-        return {}
-    out = {}
-    off = 0
-    while True:
-        # SYSTEM_PROCESS_INFORMATION (x64): UniqueProcessId @0x50, HandleCount @0x60
-        # (0x58 是 InheritedFromUniqueProcessId 父进程 PID，不是句柄数)
-        pid = ctypes.c_ulonglong.from_buffer(buf, off + 0x50).value & 0xFFFFFFFF
-        hc = ctypes.c_ulong.from_buffer(buf, off + 0x60).value
-        if pid:
-            out[pid] = hc
-        nxt = ctypes.c_ulong.from_buffer(buf, off).value
-        if nxt == 0:
-            break
-        off += nxt
-    return out
+    STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+
+    size = 2 * 1024 * 1024
+    for _ in range(7):
+        buf = ctypes.create_string_buffer(size)
+        ret_len = wintypes.ULONG(0)
+        ret = ntdll.NtQuerySystemInformation(SystemProcessInformation, buf, size, ctypes.byref(ret_len))
+        if ret == STATUS_INFO_LENGTH_MISMATCH:
+            size *= 2
+            continue
+        if ret != 0:
+            return {}
+        limit = min(size, ret_len.value if ret_len.value else size)
+        out = {}
+        off = 0
+        guard = 0
+        while off + 0x68 <= limit and guard < 65536:
+            guard += 1
+            nxt = ctypes.c_ulong.from_buffer(buf, off).value
+            if nxt != 0 and (nxt < 0x68 or off + nxt > limit):
+                break  # 异常偏移保护，防止死循环或越界
+            pid = ctypes.c_ulonglong.from_buffer(buf, off + 0x50).value & 0xFFFFFFFF
+            hc = ctypes.c_ulong.from_buffer(buf, off + 0x60).value
+            if pid:
+                out[pid] = hc
+            if nxt == 0:
+                break
+            off += nxt
+        return out
+    return {}
 
 
 def sniff(seconds=6):
+    seconds = max(1, int(seconds))
     print(f"[sniff] 采样 {seconds}s，寻找：加载采集模块 + 句柄数异常 + 新写入图片/日志 ...")
     base = {}
     for p in psutil.process_iter(["pid", "name"]):
@@ -137,20 +158,16 @@ def sniff(seconds=6):
         except Exception:
             pass
 
-    def candidates():
-        cand = {}
-        for p in psutil.process_iter(["pid", "name"]):
-            try:
-                pid = p.pid
-                mods = loaded_capture_modules(pid)
-                if mods:
-                    cand[pid] = (p.info["name"], mods)
-            except Exception:
-                pass
-        return cand
+    cand = {}
+    for p in psutil.process_iter(["pid", "name"]):
+        try:
+            pid = p.pid
+            mods = loaded_capture_modules(pid)
+            if mods:
+                cand[pid] = (p.info["name"], mods)
+        except Exception:
+            pass
 
-    cand = candidates()
-    # open_files 在 Windows 上极慢（每个进程枚举全部句柄），只对句柄增长最多的前 8 个做
     hc = _read_handle_count()
     growth = sorted(
         ((pid, hc[pid] - base.get(pid, ("", 0))[1]) for pid in cand if pid in hc),
@@ -194,105 +211,155 @@ def sniff(seconds=6):
                     score += 1
                 if score >= 3:
                     print(f"  [?] PID={pid:<6} {name:<26} 评分={score} "
-                          f"模块={mods} 句柄+{handles-bhandles} 新文件={newfiles[:3]}")
+                          f"模块={mods} 句柄+{handles-bhandles} 新文件={newfiles[:3]}", flush=True)
             except Exception:
                 pass
     print("[sniff] 采样结束。评分>=3 且持续写图片/日志的进程即高度可疑。")
+    return 0
 
 
 def kill_tree(name):
+    name = (name or "").strip()
+    if len(name) < 3:
+        print(f"[kill] 拒绝执行：进程名关键字 {name!r} 过短（至少 3 个字符），防止模糊子串误杀大批进程")
+        return 1
+    import util_proc
+    import inject_shield
+    skip_pids = {os.getpid()} | set(util_proc.ancestor_pids(os.getpid()))
     targets = []
     for p in psutil.process_iter(["pid", "name", "exe"]):
         try:
-            if name.lower() in (p.info["name"] or "").lower():
+            pn = (p.info["name"] or "")
+            pid = p.info["pid"]
+            if pid in skip_pids or inject_shield.is_self_process(pid):
+                continue
+            if name.lower() in pn.lower():
                 targets.append(p)
         except Exception:
             pass
     if not targets:
-        print(f"[kill] 未找到进程名含 {name!r} 的进程")
-        return
+        print(f"[kill] 未找到可安全结束的、进程名含 {name!r} 的目标（已自动排除本套件与父进程链）")
+        return 1
+    failed = 0
+    killed = 0
     for p in targets:
         try:
             kids = p.children(recursive=True)
-            for c in kids:
+            for c in reversed(kids):
                 try:
                     c.kill()
                 except Exception:
                     pass
             p.kill()
+            killed += 1
             print(f"[kill] 已结束 PID={p.pid} {p.name()} 及其 {len(kids)} 个子进程")
         except Exception as e:
+            failed += 1
             print(f"[kill] 失败 PID={p.pid}: {e}")
     clean_persistence(name)
+    return 0 if killed > 0 and failed == 0 else 1
 
 
 def clean_persistence(name):
     import winreg
     print("[clean] 清理 Run 键/服务/计划任务 ...")
+    removed_run = 0
     for key in RUN_KEYS:
         hive, sub = (winreg.HKEY_CURRENT_USER, key.split("\\", 1)[1]) if key.startswith("HKCU") \
             else (winreg.HKEY_LOCAL_MACHINE, key.split("\\", 1)[1])
         try:
-            k = winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WRITE)
-            i = 0
-            while True:
-                try:
-                    n, v, _ = winreg.EnumValue(k, i)
+            access = winreg.KEY_READ | winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY
+            with winreg.OpenKey(hive, sub, 0, access) as k:
+                vals = []
+                i = 0
+                while True:
+                    try:
+                        vals.append(winreg.EnumValue(k, i))
+                        i += 1
+                    except OSError:
+                        break
+                # 先完整枚举再按名删除，避免边删边递增下标漏掉紧随其后的项
+                for n, v, _ in vals:
                     if name.lower() in str(v).lower() or name.lower() in n.lower():
-                        winreg.DeleteValue(k, n)
-                        print(f"  [-] {key} -> {n}")
-                    i += 1
-                except OSError:
-                    break
-            winreg.CloseKey(k)
+                        try:
+                            winreg.DeleteValue(k, n)
+                            removed_run += 1
+                            print(f"  [-] {key} -> {n}")
+                        except Exception as e:
+                            print(f"  [x] 删除 {n} 失败: {e}")
         except Exception:
             pass
+    print(f"  Run 键共清除 {removed_run} 项")
+
     # 服务
     try:
-        import subprocess
         out = subprocess.run(["sc", "query", "state=", "all"], capture_output=True,
-                             text=True, timeout=15).stdout
+                             timeout=30, encoding="oem", errors="replace").stdout or ""
         for line in out.splitlines():
-            # sc query 的行格式是 `SERVICE_NAME: AdobeUpdateService`（冒号后带空格），
-            # 必须按 ':' 切分取右侧，否则会拿到字面量 "SERVICE_NAME:" 导致 sc stop 失败
-            if not line.startswith("SERVICE_NAME"):
+            ls = line.lstrip()
+            if not ls.upper().startswith("SERVICE_NAME"):
                 continue
-            svc = line.split(":", 1)[1].strip()
+            svc = ls.split(":", 1)[1].strip()
             if not svc or name.lower() not in svc.lower():
                 continue
-            subprocess.run(["sc", "stop", svc], capture_output=True)
-            subprocess.run(["sc", "config", svc, "start=", "disabled"], capture_output=True)
-            print(f"  [-] 服务已禁用: {svc}")
-    except Exception:
-        pass
-    # 计划任务
+            subprocess.run(["sc", "stop", svc], capture_output=True, timeout=15,
+                           encoding="oem", errors="replace")
+            subprocess.run(["sc", "config", svc, "start=", "disabled"], capture_output=True,
+                           timeout=15, encoding="oem", errors="replace")
+            print(f"  [-] 服务已停止并禁用: {svc}")
+    except Exception as e:
+        print(f"  [--] 服务清理跳过: {e}")
+
+    # 计划任务（用 csv 模块正确解析字段内逗号，保留任务路径前导反斜杠）
     try:
-        import subprocess
-        out = subprocess.run(["schtasks", "/query", "/fo", "csv", "/v"],
-                             capture_output=True, text=True, timeout=20).stdout
-        for line in out.splitlines():
-            if name.lower() in line.lower():
-                parts = line.strip('"').split('","')
-                if parts:
-                    tname = parts[0].strip('"\\')
-                    subprocess.run(["schtasks", "/delete", "/tn", tname, "/f"],
-                                   capture_output=True)
-                    print(f"  [-] 计划任务已删除: {tname}")
-    except Exception:
-        pass
+        out = subprocess.run(["schtasks", "/query", "/fo", "csv"],
+                             capture_output=True, timeout=45,
+                             encoding="oem", errors="replace").stdout or ""
+        rows = list(csv.reader(io.StringIO(out)))
+        for idx, row in enumerate(rows):
+            if not row:
+                continue
+            tname = row[0].strip()
+            if idx == 0 and (tname.lower() == "taskname" or "任务" in tname):
+                continue
+            if name.lower() not in tname.lower():
+                continue
+            if tname.lower().startswith("\\microsoft\\windows\\"):
+                continue  # 绝不动 Windows 系统自带计划任务
+            subprocess.run(["schtasks", "/delete", "/tn", tname, "/f"],
+                           capture_output=True, timeout=20,
+                           encoding="oem", errors="replace")
+            print(f"  [-] 已尝试删除计划任务: {tname}")
+    except Exception as e:
+        print(f"  [--] 计划任务清理跳过: {e}")
 
 
 def lock_log(path):
     if not os.path.exists(path):
         print(f"[lock] 文件不存在: {path}")
-        return
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("")
-    print(f"[lock] 已清空: {path}")
-    import subprocess
-    cmd = ('icacls "' + path + '" /deny Everyone:(W,D,M) /inheritance:r')
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-    print(f"[lock] ACL: {r.stdout.strip() or r.stderr.strip()}")
+        return 1
+    truncated = False
+    try:
+        with open(path, "w", encoding="utf-8"):
+            pass
+        truncated = True
+        print(f"[lock] 已清空: {path}")
+    except Exception as e:
+        print(f"[lock] 清空失败（文件可能被占用，将继续尝试 ACL 拒绝写入）: {e}")
+    r = subprocess.run(["icacls", path, "/inheritance:r", "/deny", "*S-1-1-0:(W,D,M)"],
+                       capture_output=True, timeout=15, encoding="oem", errors="replace")
+    print(f"[lock] ACL (rc={r.returncode}): {((r.stdout or '') + (r.stderr or '')).strip()}")
+    return 0 if r.returncode == 0 else 1
+
+
+def unlock_log(path):
+    if not os.path.exists(path):
+        print(f"[unlock] 文件不存在: {path}")
+        return 1
+    r = subprocess.run(["icacls", path, "/reset"],
+                       capture_output=True, timeout=15, encoding="oem", errors="replace")
+    print(f"[unlock] ACL 重置 (rc={r.returncode}): {((r.stdout or '') + (r.stderr or '')).strip()}")
+    return 0 if r.returncode == 0 else 1
 
 
 def main():
@@ -300,23 +367,26 @@ def main():
     sub = ap.add_subparsers(dest="cmd")
     p1 = sub.add_parser("snapshot"); p1.add_argument("path")
     p2 = sub.add_parser("diff"); p2.add_argument("a"); p2.add_argument("b")
-    sub.add_parser("sniff")
+    psn = sub.add_parser("sniff"); psn.add_argument("--seconds", type=int, default=6)
     p3 = sub.add_parser("kill"); p3.add_argument("name")
     p4 = sub.add_parser("lock"); p4.add_argument("path")
+    p5 = sub.add_parser("unlock"); p5.add_argument("path")
     args = ap.parse_args()
     if args.cmd == "snapshot":
-        snapshot(args.path)
+        return snapshot(args.path)
     elif args.cmd == "diff":
-        diff(args.a, args.b)
+        return diff(args.a, args.b)
     elif args.cmd == "sniff":
-        sniff()
+        return sniff(args.seconds)
     elif args.cmd == "kill":
-        kill_tree(args.name)
+        return kill_tree(args.name)
     elif args.cmd == "lock":
-        lock_log(args.path)
+        return lock_log(args.path)
+    elif args.cmd == "unlock":
+        return unlock_log(args.path)
     else:
         ap.print_help()
-    return 0
+        return 0
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ vscreen_host.py —— 常驻宿主：持有独立桌面句柄，保证桌面存
   python vscreen_host.py --list          # 列出该桌面上的窗口
   python vscreen_host.py --switch        # 切换到该桌面
   python vscreen_host.py --decoy         # 在默认桌面放诱饵窗口
-  Ctrl+C 退出（会销毁桌面，里面的程序一并结束）
+  Ctrl+C 退出（释放桌面句柄；若当前正处于该桌面会先切回 Default 桌面）
 """
 import argparse
 import ctypes
@@ -56,7 +56,7 @@ def main():
             exe = exe[:-4] + "w.exe"
         vs.launch_on(exe, a.name, a.args)
 
-    print("[host] Ctrl+C 退出（桌面及其中程序会被销毁）")
+    print("[host] Ctrl+C 退出（释放桌面句柄；其中程序不会被 Windows 自动结束）")
     try:
         while True:
             time.sleep(2)
@@ -67,6 +67,15 @@ def main():
     except KeyboardInterrupt:
         print("\n[host] 退出")
     finally:
+        # 若当前输入桌面还停留在该独立桌面，先切回 Default 防止用户卡在失联桌面
+        try:
+            hin, dname = vs.input_desktop()
+            if hin:
+                u.CloseDesktop(hin)
+            if dname == a.name:
+                vs.switch_to("Default")
+        except Exception:
+            pass
         u.CloseDesktop(hdesk)
     return 0
 

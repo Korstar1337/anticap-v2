@@ -248,7 +248,10 @@ class ToggleSwitch(tk.Canvas):
         self._redraw()
 
     def _toggle(self, _ev=None):
-        self.var.set(not bool(self.var.get()))
+        new_val = not bool(self.var.get())
+        self.var.set(new_val)
+        if self.command is not None:
+            self.command(new_val)
 
     def _redraw(self):
         self.delete("all")

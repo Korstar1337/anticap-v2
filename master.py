@@ -193,7 +193,7 @@ def cmd_run(path):
     print("[master] ===== 阶段7 生成报告 =====")
     cmd_report()
     print("[master] 防护进程仍在运行：", procs)
-    print("[master] 结束防护: python master.py stop")
+    print("[master] 彻底结束并恢复：master.py stop 或控制台右上角「一键全部恢复」")
     return 0
 
 
@@ -214,17 +214,14 @@ def cmd_report():
 
 
 def cmd_stop():
-    import util_proc
-    killed = 0
-    for pid, script in util_proc.list_helpers():
-        try:
-            psutil.Process(pid).kill()
-            killed += 1
-            print(f"[master] 已结束 PID={pid} {script}")
-        except Exception:
-            pass
-    print(f"[master] 共结束 {killed} 个防护进程")
-    return 0
+    """停掉防护并完整还原现场（统一走 undo.py，避免只杀 worker 却把常驻线程和打桩留在目标进程里）"""
+    print("[master] 执行完整停止与恢复（停守护 + 停常驻线程 + 还原打桩 + 还原标题/护盾）...", flush=True)
+    r = rt.run_script("undo.py", timeout=150, capture=True)
+    if r.stdout:
+        print(r.stdout.rstrip())
+    if r.stderr:
+        print(r.stderr.rstrip(), file=sys.stderr)
+    return r.returncode
 
 
 def cmd_protect():

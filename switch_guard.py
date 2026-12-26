@@ -66,7 +66,10 @@ def status():
         import virtual_screen as vs
         hin, dname = vs.input_desktop()
         print(f"当前输入桌面: {dname}")
-        print(f"AntiSpyVirtual: {'已创建' if vs.open_desktop(vs.VIRTUAL_NAME) else '未创建'}")
+        hd = vs.open_desktop(vs.VIRTUAL_NAME)
+        print(f"AntiSpyVirtual: {'已创建' if hd else '未创建'}")
+        if hd:
+            vs.u.CloseDesktop(hd)
         if hin:
             vs.u.CloseDesktop(hin)
     except Exception as e:
@@ -116,8 +119,7 @@ def main():
         return back()
     if a.cmd == "kill":
         import rt
-        rt.run_script("sentinel.py", "kill", a.name, timeout=None)
-        return 0
+        return rt.run_script("sentinel.py", "kill", a.name, timeout=None).returncode
     ap.print_help()
     return 0
 

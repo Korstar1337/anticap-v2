@@ -3,17 +3,20 @@
 
 统一负责：
   1. 子进程脚本调用改为调用自身 EXE 的 --worker 子命令（不再依赖外部 .py 文件）
-  2. 跨进程共享的状态文件（_resident_state.json / _patch_state.json 等）放到固定数据目录
-  3. 跨进程互斥锁 + 原子写 JSON，避免多个守护进程并发改状态文件丢记录
-  4. 禁止子进程弹黑框（CREATE_NO_WINDOW）、强制 UTF-8 输出
-  5. 提权辅助（SeDebugPrivilege / UAC 重启）
+  2. 跨进程共享的状态文件放到固定数据目录（%LOCALAPPDATA%\\AntiCapV2）
+  3. 跨权限/跨进程互斥锁 + 原子写 JSON，避免标准用户与管理员进程并发写丢记录
+  4. 禁止子进程弹黑框（CREATE_NO_WINDOW）、强制 UTF-8 输出、批量停止 worker 树
+  5. 提权辅助（SeDebugPrivilege / UAC 重启）、内嵌 DLL 按内容哈希防锁死部署
 """
 import contextlib
 import ctypes
+from ctypes import wintypes
 import json
 import os
 import subprocess
 import sys
+import time
+import uuid
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +32,56 @@ DATA_DIR = os.path.join(
 )
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 STATE_MUTEX_NAME = r"Local\AntiCapV2_StateMutex"
+GUI_MUTEX_NAME = r"Local\AntiCapV2_MainGuiMutex"
+
+# 允许 SYSTEM / Administrators / 当前交互式用户 在管理员与非管理员进程间共享同一命名互斥体
+_MUTEX_SDDL = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)"
+_SEC_ATTR_BUF = None
+_SEC_KEEPALIVE = None
+
+
+def _security_attributes():
+    global _SEC_ATTR_BUF, _SEC_KEEPALIVE
+    if _SEC_ATTR_BUF is not None:
+        return _SEC_ATTR_BUF if _SEC_ATTR_BUF is not False else None
+    try:
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD),
+        ]
+        adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+
+        psd = ctypes.c_void_p()
+        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                _MUTEX_SDDL, 1, ctypes.byref(psd), None):
+            _SEC_ATTR_BUF = False
+            return None
+
+        class SECATTR(ctypes.Structure):
+            _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p),
+                        ("bInheritHandle", wintypes.BOOL)]
+        sa = SECATTR(ctypes.sizeof(SECATTR), psd.value, False)
+        # 安全描述符与结构体一起常驻至进程退出，保证互斥体存活期指针有效
+        _SEC_KEEPALIVE = (sa, psd)
+        _SEC_ATTR_BUF = sa
+        return sa
+    except Exception:
+        _SEC_ATTR_BUF = False
+        return None
+
+
+def create_named_mutex(name, initial_owner=False):
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k.CreateMutexW.restype = wintypes.HANDLE
+    sa = _security_attributes()
+    sa_ptr = ctypes.byref(sa) if sa is not None else None
+    h = k.CreateMutexW(sa_ptr, bool(initial_owner), name)
+    if not h:
+        h = k.CreateMutexW(None, bool(initial_owner), name)
+    return h, ctypes.get_last_error()
 
 
 def ensure_dirs():
@@ -56,21 +109,26 @@ def is_own_gui_proc(pid_name):
 
 @contextlib.contextmanager
 def state_lock(timeout_ms=8000):
-    """Windows 命名互斥体，跨进程保护 JSON 状态读写"""
+    """Windows 命名互斥体，跨进程/跨完整性级别保护 JSON 与配置读写"""
     k = ctypes.WinDLL("kernel32", use_last_error=True)
-    k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
-    k.CreateMutexW.restype = ctypes.c_void_p
-    k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-    k.WaitForSingleObject.restype = ctypes.c_ulong
-    k.ReleaseMutex.argtypes = [ctypes.c_void_p]
-    k.CloseHandle.argtypes = [ctypes.c_void_p]
-    h = k.CreateMutexW(None, False, STATE_MUTEX_NAME)
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h, _ = create_named_mutex(STATE_MUTEX_NAME)
     locked = False
     try:
         if h:
-            r = k.WaitForSingleObject(h, timeout_ms)
-            locked = r in (0x0, 0x80)  # WAIT_OBJECT_0 / WAIT_ABANDONED
-        yield
+            deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+            while True:
+                remain = max(1, int((deadline - time.monotonic()) * 1000))
+                r = k.WaitForSingleObject(h, min(remain, 1000))
+                if r in (0x0, 0x80):  # WAIT_OBJECT_0 / WAIT_ABANDONED
+                    locked = True
+                    break
+                if r != 0x102 or time.monotonic() >= deadline:  # 非 WAIT_TIMEOUT 或超时
+                    break
+        yield locked
     finally:
         if h:
             if locked:
@@ -79,29 +137,61 @@ def state_lock(timeout_ms=8000):
 
 
 def load_json(path, default):
+    for attempt in range(4):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return default
+        except Exception:
+            if attempt < 3:
+                time.sleep(0.03)
+    return default
+
+
+def _atomic_write(path, writer):
+    parent = os.path.dirname(os.path.abspath(path))
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        os.makedirs(parent, exist_ok=True)
     except Exception:
-        return default
-
-
-def save_json_atomic(path, obj):
-    ensure_dirs()
-    tmp = f"{path}.{os.getpid()}.{id(obj) & 0xffff:x}.tmp"
+        pass
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=1)
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            writer(f)
             f.flush()
-        os.replace(tmp, path)
-        return True
+        for attempt in range(8):
+            try:
+                os.replace(tmp, path)
+                return True
+            except PermissionError:
+                time.sleep(0.04 * (attempt + 1))
+            except OSError as e:
+                if getattr(e, "winerror", None) in (5, 32) and attempt < 7:
+                    time.sleep(0.04 * (attempt + 1))
+                else:
+                    raise
+        return False
     except Exception:
+        return False
+    finally:
         try:
             if os.path.exists(tmp):
                 os.remove(tmp)
         except Exception:
             pass
-        return False
+
+
+def save_json_atomic(path, obj):
+    def _w(f):
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    return _atomic_write(path, _w)
+
+
+def save_text_atomic(path, text):
+    def _w(f):
+        f.write(text)
+    return _atomic_write(path, _w)
 
 
 def script_cmd(script, *args):
@@ -183,7 +273,7 @@ def install_subprocess_guard():
 
 
 def enable_debug_privilege(priv="SeDebugPrivilege"):
-    """尝试启用 SeDebugPrivilege（非管理员或失败时静默返回 False）"""
+    """尝试启用指定特权（非管理员或未授予时静默返回 False）"""
     try:
         adv = ctypes.WinDLL("advapi32", use_last_error=True)
         k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -250,93 +340,228 @@ def bundled_resource_path(name):
 
 
 def ensure_hook_dll_deployed():
-    """把内嵌的 evasion_hook.dll 释放到数据目录（远程 LoadLibraryW 需要真实磁盘路径）"""
+    """把内嵌的 evasion_hook.dll 按内容哈希释放到数据目录。
+
+    旧版固定文件名在 DLL 已被目标进程加载时会被 Windows 锁定导致新版复制静默失败；
+    按内容哈希命名后每次构建都是独立文件，原子落盘不覆盖已加载镜像。
+    INI 仍在同一目录 DATA_DIR 下（C 代码按 DLL 所在目录读取 evasion_hook.ini）。
+    """
+    import hashlib
     import shutil
-    dst = state_path("evasion_hook.dll")
     src = bundled_resource_path("evasion_hook.dll")
-    if src:
+    if not src and not IS_FROZEN:
+        cand = os.path.join(SRC_DIR, "evasion_hook.dll")
+        src = cand if os.path.exists(cand) else ""
+    if not src or not os.path.exists(src):
+        return ""
+    try:
+        with open(src, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()[:16]
+        dst = state_path(f"evasion_hook_{digest}.dll")
+        src_size = os.path.getsize(src)
+        if os.path.exists(dst) and os.path.getsize(dst) == src_size:
+            return dst
+        tmp = state_path(f"evasion_hook_{digest}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
         try:
-            need_copy = True
-            if os.path.exists(dst):
-                s1, s2 = os.stat(src).st_size, os.stat(dst).st_size
-                need_copy = (s1 != s2)
-            if need_copy:
-                shutil.copyfile(src, dst)
+            shutil.copyfile(src, tmp)
+            for _ in range(6):
+                try:
+                    os.replace(tmp, dst)
+                    break
+                except PermissionError:
+                    time.sleep(0.05)
+            if not os.path.exists(dst) and os.path.exists(tmp):
+                shutil.copyfile(tmp, dst)
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+        # 顺手清理未被占用的旧哈希 DLL（正被目标进程加载的会被系统拒绝删除，静默忽略）
+        try:
+            for fn in os.listdir(DATA_DIR):
+                if fn.startswith("evasion_hook_") and fn.endswith(".dll") and fn != os.path.basename(dst):
+                    try:
+                        os.remove(os.path.join(DATA_DIR, fn))
+                    except Exception:
+                        pass
         except Exception:
             pass
-    return dst if os.path.exists(dst) else src
+        return dst if os.path.exists(dst) else ""
+    except Exception:
+        return src if os.path.exists(src) else ""
 
 
 def worker_pid_of(pid):
-    """若 pid 是 onefile 引导父进程，返回真正执行 Python 的内层子进程 PID；否则原样返回"""
+    """若 pid 是 onefile 引导父进程，沿「命令行完全相同」的子进程找到内层 Python PID。
+
+    只跟命令行一致的直接子进程（PyInstaller 内层与外层 argv 相同），
+    避免把该 worker 自己再拉起的其它 worker 孙进程误当成自己的内层。
+    """
     try:
         import psutil
         cur = psutil.Process(pid)
         exe = (cur.exe() or "").lower()
+        cur_cmd = cur.cmdline()
         for _ in range(3):
-            ch = [c for c in cur.children() if (c.exe() or "").lower() == exe]
-            if not ch:
+            nxt = None
+            for c in cur.children():
+                try:
+                    if (c.exe() or "").lower() == exe and c.cmdline() == cur_cmd:
+                        nxt = c
+                        break
+                except Exception:
+                    continue
+            if nxt is None:
                 break
-            cur = ch[0]
+            cur = nxt
+            cur_cmd = cur.cmdline()
         return cur.pid
     except Exception:
         return pid
 
 
-def stop_popen(popen_or_pid, timeout=3.0):
-    """停止由本套件 EXE 拉起的子进程：先停内层 Python worker，让引导父进程自然清理退出"""
-    import time
-    pid = popen_or_pid.pid if hasattr(popen_or_pid, "pid") else int(popen_or_pid)
+def _ancestor_pids_ps(pid):
+    out = []
     try:
         import psutil
+        cur = psutil.Process(pid)
+        for _ in range(32):
+            ppid = cur.ppid()
+            if not ppid or ppid in out or ppid == pid:
+                break
+            out.append(ppid)
+            cur = psutil.Process(ppid)
+    except Exception:
+        pass
+    return out
+
+
+def stop_pids(pids, timeout=3.0):
+    """批量停止一组 worker 进程：先杀各自内层 Python 与子进程，再统一等引导父进程清理退出"""
+    import psutil
+    orig_pids = []
+    for p in pids:
+        try:
+            ip = int(p)
+            if ip not in orig_pids and ip != os.getpid():
+                orig_pids.append(ip)
+        except Exception:
+            pass
+    if not orig_pids:
+        return
+
+    inner_map = {}
+    outer_procs = {}
+    inner_procs = []
+    seen_inner = set()
+    for pid in orig_pids:
+        try:
+            root = psutil.Process(pid)
+            outer_procs[pid] = root
+        except Exception:
+            root = None
+        inner_pid = worker_pid_of(pid) if IS_FROZEN else pid
+        inner_map[pid] = inner_pid
+        try:
+            ip = psutil.Process(inner_pid)
+            if inner_pid not in seen_inner:
+                seen_inner.add(inner_pid)
+                inner_procs.append(ip)
+        except Exception:
+            pass
+
+    # 1) 先杀内层 worker 拉起的子进程，再杀内层 worker（非阻塞 kill，全部发完再统一等）
+    for ip in inner_procs:
+        try:
+            kids = ip.children(recursive=True)
+        except Exception:
+            kids = []
+        for c in reversed(kids):
+            try:
+                c.kill()
+            except Exception:
+                pass
+        try:
+            ip.kill()
+        except Exception:
+            pass
+
+    # 2) 等引导父进程自然退出清理 _MEI（最长 timeout 秒）
+    deadline = time.monotonic() + max(0.1, timeout)
+    while time.monotonic() < deadline:
+        any_alive = False
+        for pid, root in outer_procs.items():
+            try:
+                if root.is_running() and root.status() != psutil.STATUS_ZOMBIE:
+                    any_alive = True
+                    break
+            except Exception:
+                pass
+        if not any_alive:
+            break
+        time.sleep(0.05)
+
+    # 3) 超时兜底：清理残留引导父进程整棵树与未退出内层
+    for root in outer_procs.values():
+        try:
+            if not root.is_running() or root.status() == psutil.STATUS_ZOMBIE:
+                continue
+            for c in reversed(root.children(recursive=True)):
+                try:
+                    c.kill()
+                except Exception:
+                    pass
+            root.kill()
+        except Exception:
+            pass
+    for ip in inner_procs:
+        try:
+            if ip.is_running():
+                ip.kill()
+        except Exception:
+            pass
+
+
+def stop_popen(popen_or_pid, timeout=3.0):
+    """停止由本套件 EXE 拉起的子进程，并回收 Popen 句柄"""
+    pid = popen_or_pid.pid if hasattr(popen_or_pid, "pid") else int(popen_or_pid)
+    try:
+        import psutil  # noqa: F401
     except Exception:
         try:
             popen_or_pid.kill()
         except Exception:
             pass
         return
-
-    # 若进程已退出，仅确认
-    try:
-        root = psutil.Process(pid)
-        if root.status() == psutil.STATUS_ZOMBIE:
-            return
-    except Exception:
-        return
-
-    inner_pid = worker_pid_of(pid) if IS_FROZEN else pid
-
-    # 1) 先杀内层 Python worker 自身的子进程，再杀内层 worker（不要先杀引导父进程以免孤儿）
-    try:
-        inner = psutil.Process(inner_pid)
-        children = inner.children(recursive=True)
-        for c in reversed(children):
-            try:
-                c.kill()
-            except Exception:
-                pass
-        inner.kill()
-    except Exception:
-        pass
-
-    # 2) 给引导父进程最多 timeout 秒自然退出（它会自动清理 _MEI 临时目录）
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    stop_pids([pid], timeout=timeout)
+    if hasattr(popen_or_pid, "wait"):
         try:
-            if not psutil.pid_exists(pid):
-                return
+            popen_or_pid.wait(timeout=1.5)
         except Exception:
-            return
-        time.sleep(0.05)
+            pass
 
-    # 3) 超时兜底：清整棵树，避免残留
+
+def split_cmdline(cmdline_str):
+    """用 Win32 CommandLineToArgvW 按 Windows 规则解析参数串（正确处理双引号与反斜杠）"""
+    s = (cmdline_str or "").strip()
+    if not s:
+        return []
     try:
-        root = psutil.Process(pid)
-        for c in root.children(recursive=True):
-            try:
-                c.kill()
-            except Exception:
-                pass
-        root.kill()
+        sh = ctypes.WinDLL("shell32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        sh.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+        sh.CommandLineToArgvW.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        k.LocalFree.argtypes = [ctypes.c_void_p]
+        k.LocalFree.restype = ctypes.c_void_p
+        argc = ctypes.c_int(0)
+        argv = sh.CommandLineToArgvW(s, ctypes.byref(argc))
+        if not argv:
+            return [s]
+        try:
+            return [argv[i] for i in range(argc.value)]
+        finally:
+            k.LocalFree(ctypes.cast(argv, ctypes.c_void_p))
     except Exception:
-        pass
+        return s.split()

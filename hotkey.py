@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-hotkey.py —— 全局热键（不用切命令行就能开关防护）
-热键（默认修饰键 ctrl+alt+shift，可用 --mod 改）：
-  Ctrl+Alt+Shift+S  切换护盾（开/关）
-  Ctrl+Alt+Shift+D  显示当前状态
-  Ctrl+Alt+Shift+Q  退出热键监听
-用法：
-  python hotkey.py
-  python hotkey.py --no-shield   只注册状态/退出热键
-  python hotkey.py --mod ctrl+alt  改成 Ctrl+Alt+S/D/Q
+hotkey.py —— 全局热键（不用切命令行就能开关护盾）
+默认热键（修饰键 ctrl+alt+shift，可用 --mod 改）：
+  +S  切换护盾（开/关，关护盾只停本组目标窗口的常驻线程，不影响其它护盾）
+  +D  显示当前状态
+  +Q  退出热键监听（自动注销热键并销毁窗口）
 """
 import argparse
 import ctypes
 from ctypes import wintypes
 import sys
+import time
 
 import win32gui
 import win32con
@@ -27,17 +24,19 @@ MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 WM_HOTKEY = 0x0312
+WM_QUIT = 0x0012
 WDA = 0x11
 
 u = ctypes.WinDLL("user32", use_last_error=True)
 u.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 u.GetWindowDisplayAffinity.restype = wintypes.BOOL
+u.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+u.SetWindowDisplayAffinity.restype = wintypes.BOOL
 
 state = {"on": False, "no_shield": False}
 
 
 def sync_state():
-    """从实际 affinity 同步护盾开关状态，避免启动后状态显示与实际不符"""
     wins = harden.target_windows()
     state["on"] = bool(wins) and all(
         (lambda a: (u.GetWindowDisplayAffinity(h, ctypes.byref(a)) and a.value == WDA))(
@@ -47,17 +46,22 @@ def sync_state():
 
 
 def toggle_shield():
-    state["on"] = not state["on"]
-    if state["on"]:
-        for hwnd, pid, name in harden.target_windows():
+    cur_on = sync_state()
+    want_on = not cur_on
+    wins = harden.target_windows()
+    hwnds = [h for h, _, _ in wins]
+    if want_on:
+        for hwnd, pid, name in wins:
             inject_shield.inject_set_affinity(hwnd, verify=True, resident=True)
-        print("[hotkey] 护盾: 开", flush=True)
     else:
-        # 通知常驻线程退出 + affinity 归 0
-        inject_shield.stop_resident()
-        for hwnd, pid, name in harden.target_windows():
-            inject_shield.inject_set_affinity(hwnd, verify=True, value=0)
-        print("[hotkey] 护盾: 关", flush=True)
+        # 只停目标窗口的常驻线程，不全局停掉其它模块的常驻护盾
+        if hwnds:
+            inject_shield.stop_resident(hwnds=hwnds)
+        for hwnd, pid, name in wins:
+            if not u.SetWindowDisplayAffinity(hwnd, 0):
+                inject_shield.inject_set_affinity(hwnd, verify=True, value=0, quiet=True)
+    state["on"] = sync_state()
+    print(f"[hotkey] 护盾: {'开' if state['on'] else '关'}", flush=True)
 
 
 def show_status():
@@ -99,33 +103,46 @@ def main():
 
     if not registered:
         print("[hotkey] 所有热键都注册失败，退出")
+        win32gui.DestroyWindow(hwnd)
         return 1
     print("[hotkey] 已注册: " + " / ".join(
-        f"{a.mod}+{chr(k)} {n}" for _, k, n in registered))
+        f"{a.mod}+{chr(k)} {n}" for _, k, n in registered), flush=True)
 
-    # 用 ctypes 直接调 user32 的消息循环，避免 pywin32 包装层签名不一致
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
                                     wintypes.UINT, wintypes.UINT, wintypes.UINT]
     user32.PeekMessageW.restype = wintypes.BOOL
     user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
     user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
-    import time
     msg = wintypes.MSG()
-    while True:
-        if user32.PeekMessageW(ctypes.byref(msg), hwnd, 0, 0, 1):  # PM_REMOVE
-            if msg.message == WM_HOTKEY:
-                if msg.wParam == 1 and not state["no_shield"]:
-                    toggle_shield()
-                elif msg.wParam == 2:
-                    show_status()
-                elif msg.wParam == 3:
-                    print("[hotkey] 退出")
+    try:
+        while True:
+            # hwnd 传 None 以接收 WM_HOTKEY（若投给线程）与 WM_QUIT
+            if user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                if msg.message == WM_QUIT:
                     break
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
-        else:
-            time.sleep(0.05)
+                if msg.message == WM_HOTKEY:
+                    if msg.wParam == 1 and not state["no_shield"]:
+                        toggle_shield()
+                    elif msg.wParam == 2:
+                        show_status()
+                    elif msg.wParam == 3:
+                        print("[hotkey] 退出", flush=True)
+                        break
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            else:
+                time.sleep(0.05)
+    finally:
+        for hid, _, _ in registered:
+            try:
+                win32gui.UnregisterHotKey(hwnd, hid)
+            except Exception:
+                pass
+        try:
+            win32gui.DestroyWindow(hwnd)
+        except Exception:
+            pass
     return 0
 
 
