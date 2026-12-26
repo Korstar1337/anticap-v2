@@ -32,6 +32,7 @@ import win32gui
 
 import dpi_aware
 dpi_aware.ensure_dpi_aware()
+import rt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WDA = 0x11
@@ -44,9 +45,10 @@ RESULTS = []
 
 def run(script, *args, timeout=30):
     try:
-        r = subprocess.run([sys.executable, os.path.join(HERE, script)] + list(args),
+        r = subprocess.run(rt.script_cmd(script, *args),
                            capture_output=True, text=True, timeout=timeout,
-                           encoding="utf-8", errors="ignore")
+                           encoding="utf-8", errors="replace",
+                           cwd=rt.DATA_DIR, creationflags=rt.CREATE_NO_WINDOW)
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except Exception as e:
         return -1, str(e)
@@ -148,19 +150,24 @@ def main():
 
         # T9 patch_api 无害测试
         if not a.skip_patch:
-            tp = os.path.join(HERE, "_test_target.py")
+            tp = rt.state_path("_test_target.py")
             with open(tp, "w", encoding="utf-8") as f:
                 f.write('import ctypes, time\n'
                         'ctypes.WinDLL("user32"); ctypes.WinDLL("gdi32")\n'
                         'time.sleep(30)\n')
-            proc = subprocess.Popen([sys.executable, tp],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if rt.IS_FROZEN:
+                target_cmd = [sys.executable, tp]
+            else:
+                target_cmd = [sys.executable, tp]
+            proc = subprocess.Popen(target_cmd,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=rt.CREATE_NO_WINDOW)
             time.sleep(1.2)
             try:
                 rc1, o1 = run("patch_api.py", "--pid", str(proc.pid), "--preset", "capture")
                 alive1 = proc.poll() is None
                 rc2, o2 = run("patch_api.py", "--pid", str(proc.pid), "--preset", "capture")
-                st = os.path.join(HERE, "_patch_state.json")
+                st = rt.state_path("_patch_state.json")
                 # 期望条数从 PRESETS 动态读取，避免改 preset 后这里又写死对不上
                 import patch_api
                 expected = len(patch_api.PRESETS["capture"])
@@ -173,30 +180,22 @@ def main():
                        f"打桩={'OK' if rc1==0 else 'FAIL'} 去重={'OK' if dedup else 'FAIL'} "
                        f"还原={'OK' if rc3==0 else 'FAIL'} 进程存活={alive1 and alive2}")
             finally:
-                proc.kill()
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    pass
+                rt.stop_popen(proc, timeout=3.0)
                 try:
                     os.remove(tp)
                 except Exception:
                     pass
 
         # T10 诱饵窗口
-        dp = os.path.join(HERE, "_decoy_window.py")
-        proc = subprocess.Popen([sys.executable, dp],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(rt.script_cmd("_decoy_window.py"),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                cwd=rt.DATA_DIR, creationflags=rt.CREATE_NO_WINDOW)
         time.sleep(1.5)
         try:
             h = win32gui.FindWindow("AntiCapDecoyClass", None)
             record("T10 诱饵窗口", bool(h), f"hwnd={h}" if h else "未创建")
         finally:
-            proc.kill()
-            try:
-                proc.wait(timeout=3)
-            except Exception:
-                pass
+            rt.stop_popen(proc, timeout=3.0)
 
     finally:
         cleanup()

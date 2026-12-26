@@ -22,6 +22,7 @@ shield.py —— 窗口防截图护盾（通用版，自动处理 UIPI 拒绝）
 import argparse
 import ctypes
 from ctypes import wintypes
+import os
 import sys
 import time
 
@@ -75,9 +76,15 @@ def parse_names(name):
 
 
 def make_filter(args):
+    import rt
     names = parse_names(args.name)
+    include_self = bool(getattr(args, "include_self", False))
 
     def ok(hwnd, pid):
+        if pid == os.getpid():
+            return False
+        if not include_self and rt.is_own_gui_proc(proc_name(pid)):
+            return False
         if args.pid and pid != args.pid:
             return False
         if names and not any(n in proc_name(pid) for n in names):
@@ -145,6 +152,8 @@ def main():
     ap.add_argument("--interval", type=int, default=500)
     ap.add_argument("--no-inject", action="store_true",
                     help="禁用 error=5 时的远程注入回落")
+    ap.add_argument("--include-self", action="store_true",
+                    help="连本控制台面板一起加护盾（默认跳过面板）")
     args = ap.parse_args()
 
     filt = make_filter(args)

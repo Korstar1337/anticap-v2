@@ -194,10 +194,9 @@ def launch_on(exe, desktop=VIRTUAL_NAME, args=()):
 
 def spawn_decoy(desktop="Default"):
     """在默认桌面（老师软件所在桌面）放诱饵窗口，让它抓到无害画面"""
-    here = os.path.dirname(os.path.abspath(__file__))
-    decoy_py = os.path.join(here, "_decoy_window.py")
-    # _decoy_window.py 随套件提供，纯 ctypes 原生 Win32 窗口，无 tkinter 依赖
-    return launch_on(sys.executable, desktop, [decoy_py])
+    import rt
+    cmd = rt.script_cmd("_decoy_window.py")
+    return launch_on(cmd[0], desktop, cmd[1:])
 
 
 def cmd_status():
@@ -231,6 +230,7 @@ def main():
     sub.add_parser("verify")
     sub.add_parser("create"); sub.add_parser("switch"); sub.add_parser("back")
     sub.add_parser("decoy")
+    pv = sub.add_parser("visit"); pv.add_argument("--seconds", type=int, default=15)
     p = sub.add_parser("launch"); p.add_argument("exe"); p.add_argument("args", nargs="*")
     sub.add_parser("setup")
     args = ap.parse_args()
@@ -248,6 +248,13 @@ def main():
         switch_to("Default")
     elif args.cmd == "decoy":
         spawn_decoy()
+    elif args.cmd == "visit":
+        secs = max(3, int(args.seconds))
+        if switch_to(name):
+            print(f"[vscreen] 已切到独立桌面 {name}，{secs} 秒后自动切回 Default（也可点「切回默认桌面」提前返回）", flush=True)
+            time.sleep(secs)
+            switch_to("Default")
+            print("[vscreen] 已自动切回 Default 桌面", flush=True)
     elif args.cmd == "launch":
         launch_on(args.exe, name, args.args)
     elif args.cmd == "setup":

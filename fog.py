@@ -17,6 +17,7 @@ fog.py —— 窗口切换记录反制（通用，不依赖目标软件名）
 import argparse
 import ctypes
 from ctypes import wintypes
+import os
 import random
 import time
 import sys
@@ -83,14 +84,59 @@ def protected(hwnd):
         return False
     if state["pid"] and pid != state["pid"]:
         return False
+    pn = proc_name(pid)
+    try:
+        import rt
+        if rt.is_own_gui_proc(pn):
+            return False
+    except Exception:
+        pass
     names = [n.strip().lower() for n in state["name"].split(",") if n.strip()]
-    if names and not any(n in proc_name(pid) for n in names):
+    if names and not any(n in pn for n in names):
         return False
     return True
 
 
 def decoy_title():
     return state["decoy"] or random.choice(DECOYS)
+
+
+def _fog_state_path():
+    import rt
+    return rt.state_path("_fog_titles.json")
+
+
+def _save_orig():
+    try:
+        import rt
+        rt.save_json_atomic(_fog_state_path(), {str(k): v for k, v in state["orig"].items()})
+    except Exception:
+        pass
+
+
+def restore_all():
+    import rt
+    data = rt.load_json(_fog_state_path(), {})
+    n = 0
+    if isinstance(data, dict):
+        for k, orig in data.items():
+            try:
+                hwnd = int(k)
+            except Exception:
+                continue
+            try:
+                if win32gui.IsWindow(hwnd):
+                    win32gui.SetWindowText(hwnd, str(orig))
+                    n += 1
+            except Exception:
+                pass
+    try:
+        if os.path.exists(_fog_state_path()):
+            os.remove(_fog_state_path())
+    except Exception:
+        pass
+    print(f"[fog] 已恢复 {n} 个窗口的原始标题", flush=True)
+    return 0
 
 
 def write_log(hwnd, old, new, pid):
@@ -116,6 +162,7 @@ def fog_one(hwnd):
         return
     if hwnd not in state["orig"] and cur:
         state["orig"][hwnd] = cur
+        _save_orig()
     try:
         win32gui.SetWindowText(hwnd, target)   # 跨进程改标题：发送 WM_SETTEXT
     except Exception:
@@ -170,7 +217,14 @@ def main():
     ap.add_argument("--restore", action="store_true")
     ap.add_argument("--log", default="")
     ap.add_argument("--interval", type=int, default=400)
+    ap.add_argument("--restore-all", action="store_true", help="从持久化记录恢复全部被改窗口的原始标题")
     args = ap.parse_args()
+
+    if args.restore_all:
+        return restore_all()
+
+    import rt
+    state["orig"] = {int(k): v for k, v in rt.load_json(_fog_state_path(), {}).items() if str(k).isdigit()}
 
     state.update(pid=args.pid, name=args.name, decoy=args.decoy,
                  restore=args.restore, log=args.log)

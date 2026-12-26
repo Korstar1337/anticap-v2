@@ -75,21 +75,25 @@ def status():
 
 
 def decoy():
-    """独立桌面 + 默认桌面诱饵窗口 + 切到独立桌面"""
+    """独立桌面 + 默认桌面诱饵窗口 + 切到独立桌面（后台宿主保持桌面句柄）"""
+    import rt
     print("[switch_guard] 启动独立桌面隔离 + 诱饵窗口 ...")
-    subprocess.run([sys.executable, os.path.join(HERE, "vscreen_host.py"),
-                    "--decoy", "--switch"], check=False)
+    p = rt.spawn_script("vscreen_host.py", "--decoy", "--switch",
+                        log_name="vscreen_host_switch.log")
+    print(f"[switch_guard] 虚拟屏宿主已启动 PID={p.pid}（停止该进程即释放桌面）")
 
 
 def fog():
     """仅标题诱饵（不切桌面）"""
+    import rt
     print("[switch_guard] 启动标题诱饵 ...")
-    subprocess.run([sys.executable, os.path.join(HERE, "fog.py")], check=False)
+    p = rt.spawn_script("fog.py", log_name="fog_switch.log")
+    print(f"[switch_guard] 标题迷雾已启动 PID={p.pid}")
 
 
 def back():
-    subprocess.run([sys.executable, os.path.join(HERE, "virtual_screen.py"), "back"],
-                   check=False)
+    import rt
+    rt.run_script("virtual_screen.py", "back")
 
 
 def main():
@@ -111,8 +115,8 @@ def main():
     if a.cmd == "back":
         return back()
     if a.cmd == "kill":
-        subprocess.run([sys.executable, os.path.join(HERE, "sentinel.py"), "kill", a.name],
-                       check=False)
+        import rt
+        rt.run_script("sentinel.py", "kill", a.name, timeout=None)
         return 0
     ap.print_help()
     return 0

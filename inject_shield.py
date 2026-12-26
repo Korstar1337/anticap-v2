@@ -60,8 +60,14 @@ PROTECTED_NAMES = {
     "dwm.exe", "fontdrvhost.exe", "spoolsv.exe", "sihost.exe", "ctfmon.exe",
 }
 
+import rt
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-STATE_FILE = os.path.join(HERE, "_resident_state.json")
+STATE_FILE = rt.state_path("_resident_state.json")
+try:
+    rt.enable_debug_privilege()
+except Exception:
+    pass
 
 # ---- 函数原型 ----
 k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -375,78 +381,134 @@ def inject_set_affinity(hwnd, verify=True, value=None, resident=False, quiet=Fal
         k.CloseHandle(hproc)
 
 
+def _stop_entry_memory(pid, p_code, p_param):
+    h = k.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
+    if not h:
+        return False
+    try:
+        written = ctypes.c_size_t(0)
+        flag = ctypes.c_ulong(1)
+        ok = k.WriteProcessMemory(h, p_param + 32, ctypes.byref(flag), 4,
+                                  ctypes.byref(written))
+        return bool(ok)
+    finally:
+        k.CloseHandle(h)
+
+
+def _free_entry_memory(pid, p_code, p_param):
+    h = k.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
+    if not h:
+        return
+    try:
+        if p_code:
+            k.VirtualFreeEx(h, p_code, 0, 0x8000)
+        k.VirtualFreeEx(h, p_param, 0, 0x8000)
+    finally:
+        k.CloseHandle(h)
+
+
 def _save_resident(pid, name, hwnd, p_code, p_param):
-    data = {}
-    if os.path.exists(STATE_FILE):
-        try:
-            data = json.load(open(STATE_FILE, encoding="utf-8"))
-        except Exception:
-            data = {}
     key = f"{pid}:{hwnd}"
-    # 同一窗口重复安装常驻线程前，先停掉旧的，避免内存泄漏和线程叠加
-    if key in data:
-        old = data[key]
-        h = k.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
-        if h:
-            try:
+    to_free = []
+    with rt.state_lock():
+        data = rt.load_json(STATE_FILE, {})
+        if not isinstance(data, dict):
+            data = {}
+        if key in data:
+            old = data[key]
+            if _stop_entry_memory(pid, old.get("p_code"), old.get("p_param")):
+                to_free.append(old)
+        data[key] = {"pid": pid, "name": name, "hwnd": hwnd,
+                     "p_code": p_code, "p_param": p_param}
+        rt.save_json_atomic(STATE_FILE, data)
+    if to_free:
+        import time
+        time.sleep(0.25)
+        for old in to_free:
+            _free_entry_memory(pid, old.get("p_code"), old.get("p_param"))
+
+
+def stop_resident(hwnds=None, pids=None):
+    """给常驻线程的 stopFlag 写 1，等它们退出后释放远程内存。
+
+    hwnds / pids 为 None 时停止全部（原行为）；指定其中之一时只停匹配的常驻线程，
+    其余常驻线程与 _resident_state.json 记录保持不动。
+    """
+    import time
+    hwnd_filter = set(hwnds) if hwnds is not None else None
+    pid_filter = set(pids) if pids is not None else None
+
+    with rt.state_lock():
+        data = rt.load_json(STATE_FILE, {})
+        if not isinstance(data, dict):
+            data = {}
+        if not data:
+            if hwnd_filter is None and pid_filter is None:
+                try:
+                    if os.path.exists(STATE_FILE):
+                        os.remove(STATE_FILE)
+                except Exception:
+                    pass
+            return 0
+
+        chosen, keep = [], {}
+        for key, ent in data.items():
+            pid = ent.get("pid")
+            hwnd = ent.get("hwnd")
+            match = True
+            if hwnd_filter is not None and hwnd not in hwnd_filter:
+                match = False
+            if pid_filter is not None and pid not in pid_filter:
+                match = False
+            if match:
+                chosen.append(ent)
+            else:
+                keep[key] = ent
+
+        handles = []
+        for ent in chosen:
+            pid = ent.get("pid")
+            p_param = ent.get("p_param")
+            if not pid or not p_param:
+                continue
+            h = k.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
+            if not h:
+                continue
+            handles.append((h, ent))
+
+        stopped = 0
+        try:
+            for h, ent in handles:
                 written = ctypes.c_size_t(0)
                 flag = ctypes.c_ulong(1)
-                k.WriteProcessMemory(h, old["p_param"] + 32, ctypes.byref(flag), 4,
-                                     ctypes.byref(written))
-                import time
-                time.sleep(0.25)
-                k.VirtualFreeEx(h, old["p_code"], 0, 0x8000)
-                k.VirtualFreeEx(h, old["p_param"], 0, 0x8000)
-            finally:
-                k.CloseHandle(h)
-    data[key] = {"pid": pid, "name": name, "hwnd": hwnd,
-                 "p_code": p_code, "p_param": p_param}
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=1)
-    except Exception:
-        pass
-
-
-def stop_resident():
-    """给所有常驻线程的 stopFlag 写 1，等它们退出后释放远程内存"""
-    if not os.path.exists(STATE_FILE):
-        return 0
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return 0
-    n = 0
-    import time
-    for key, ent in data.items():
-        pid = ent.get("pid")
-        p_param = ent.get("p_param")
-        p_code = ent.get("p_code")
-        if not pid or not p_param:
-            continue
-        h = k.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
-        if not h:
-            continue
-        try:
-            written = ctypes.c_size_t(0)
-            flag = ctypes.c_ulong(1)
-            if k.WriteProcessMemory(h, p_param + 32, ctypes.byref(flag), 4,
-                                    ctypes.byref(written)):
-                n += 1
-                # 等常驻线程退出（Sleep 100ms），再释放远程内存；
-                # 释放仍在执行的代码页会崩目标进程，所以必须等
-                time.sleep(0.25)
-                if p_code:
-                    k.VirtualFreeEx(h, p_code, 0, 0x8000)
-                k.VirtualFreeEx(h, p_param, 0, 0x8000)
+                if k.WriteProcessMemory(h, ent["p_param"] + 32, ctypes.byref(flag), 4,
+                                        ctypes.byref(written)):
+                    stopped += 1
         finally:
-            k.CloseHandle(h)
-    try:
-        os.remove(STATE_FILE)
-    except Exception:
-        pass
-    return n
+            for h, _ in handles:
+                k.CloseHandle(h)
+
+        # 等所有已标记退出的常驻线程真正离开代码页（Sleep 100ms），再统一释放内存
+        if stopped:
+            time.sleep(0.35)
+            for ent in chosen:
+                _free_entry_memory(ent.get("pid"), ent.get("p_code"), ent.get("p_param"))
+
+        # 顺带清理目标进程已退出的陈旧记录
+        for key in list(keep):
+            pid = keep[key].get("pid")
+            if pid and not psutil.pid_exists(pid):
+                del keep[key]
+
+        if keep:
+            rt.save_json_atomic(STATE_FILE, keep)
+        else:
+            try:
+                if os.path.exists(STATE_FILE):
+                    os.remove(STATE_FILE)
+            except Exception:
+                pass
+    return stopped
 
 
 def inject_dll(pid, dll_path, quiet=False):
